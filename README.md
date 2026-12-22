@@ -18,7 +18,7 @@ Browser-based remote screen viewer over WebSocket. A Rust server captures a moni
 - Monitor capture via `xcap`.
 - JPEG frames over WebSocket (`/ws`).
 - Built-in viewer at `/`, no external CDN.
-- Optional mouse click/move, scroll and Unicode key injection (`enigo`).
+- Optional mouse click/move, scroll, Unicode characters, special keys (Enter, Backspace, arrows, F1–F12) and modifier shortcuts (Ctrl/Shift/Alt/Meta) via `enigo`.
 - Shared token authentication and `/health` endpoint.
 
 ## Quick start
@@ -55,7 +55,7 @@ With input control:
 1. The browser opens `/` and connects to `/ws?token=...`.
 2. The server captures the selected monitor and sends binary JPEG frames.
 3. The browser updates an `<img>` element using blob URLs.
-4. With control enabled, click, scroll and Unicode key events are sent as JSON and injected using normalized coordinates.
+4. With control enabled, click, scroll and key events (including modifiers and special keys) are sent as JSON and injected using normalized coordinates.
 
 ## Security
 
