@@ -4,25 +4,29 @@
 [![License: AGPL-3.0-only](https://img.shields.io/badge/license-AGPL--3.0--only-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-stable-orange.svg)](https://www.rust-lang.org/)
 
-Browser-based remote screen viewer over WebSocket. A Rust server captures a monitor, encodes JPEG frames and streams them to a browser; optional `--allow-control` input is injected via `enigo`, optional `--allow-clipboard` text clipboard sync is available between the host and the browser, and optional `--allow-files` file transfer exposes a file list, upload, download and delete API with a matching viewer panel.
+Browser-based remote screen viewer over WebSocket. A Rust server captures a monitor, encodes JPEG frames and streams them to a browser; optional `--allow-control` input is injected via `enigo`, optional `--allow-clipboard` text clipboard sync is available between the host and the browser, and optional `--allow-files` file transfer exposes a file list, upload, download and delete API with a matching viewer panel. Binding to a non-loopback address requires a shared token unless `--allow-insecure` is passed.
 
 ## Why PeerScreen
 
 - View a remote screen from any modern browser without installing a client.
 - One Rust binary and a built-in HTML viewer.
 - Read-only by default; input control, clipboard sync and file transfer are opt-in.
+- Safe defaults: token-less servers stay on loopback, non-loopback binds without a token are refused at startup, security headers are sent on every response, and concurrent streams are limited.
 - Works over LAN, VPN or Tailscale without a cloud relay.
 
 ## Features
 
 - Monitor capture via `xcap`.
 - JPEG frames over WebSocket (`/ws`).
-- Built-in viewer at `/`, no external CDN.
-- Optional mouse click/move, scroll, Unicode characters, special keys (Enter, Backspace, arrows, F1–F12) and modifier shortcuts (Ctrl/Shift/Alt/Meta) via `enigo`.
+- Built-in viewer at `/`, no external CDN, with a **Fullscreen** button.
+- Optional mouse click/move, double-click (`click` with `count` 1–3), drag (`drag` with start/end coordinates), scroll, Unicode characters, special keys (Enter, Backspace, arrows, F1–F12) and modifier shortcuts (Ctrl/Shift/Alt/Meta) via `enigo`.
 - Optional text clipboard sync between the host and the browser via `/api/clipboard` and viewer buttons (`--allow-clipboard`).
 - Optional file transfer via `/api/files` and the viewer **Files** panel: list, upload raw bytes up to 25 MiB, download and delete files inside a configurable directory (`--allow-files`, `--files-dir`).
 - Monitor list via `/api/monitors`; per-connection `monitor`, `fps` and `quality` overrides with viewer controls.
-- Shared token authentication and `/health` endpoint.
+- Shared token authentication via `?token=...`, `X-API-Token` or `Authorization: Bearer` with constant-time comparison; `/health` stays public.
+- Authenticated `/api/status` endpoint reporting version, uptime and active/max clients.
+- Security headers on all responses (`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Cache-Control`, `Content-Security-Policy`).
+- Concurrent WebSocket client limit (`--max-clients`, default `8`, range 1–64); connections over the limit receive `503` JSON.
 
 ## Quick start
 
@@ -35,6 +39,12 @@ cargo build --release
 ```
 
 Open <http://127.0.0.1:8090/?token=change-me>.
+
+The default `127.0.0.1:8090` listener is loopback-only and can run without a token for local read-only viewing:
+
+```bash
+./target/release/peerscreen serve
+```
 
 With input control:
 
@@ -54,12 +64,20 @@ With file transfer:
 ./target/release/peerscreen serve --listen 0.0.0.0:8090 --token change-me --allow-files --files-dir ./shared-files
 ```
 
+Explicitly allow a non-loopback bind without a token (insecure; trusted networks only):
+
+```bash
+./target/release/peerscreen serve --listen 0.0.0.0:8090 --allow-insecure
+```
+
 ## Options
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `--listen` | `127.0.0.1:8090` | Bind address |
-| `--token` | env `PEERSCREEN_TOKEN` | Shared viewer token |
+| `--listen` | `127.0.0.1:8090` | Bind address. Non-loopback addresses require a token unless `--allow-insecure` is passed. |
+| `--token` | env `PEERSCREEN_TOKEN` | Shared viewer token; accepted as `?token=...`, `X-API-Token` or `Authorization: Bearer <token>` |
+| `--allow-insecure` | off | Allow binding to a non-loopback address without a token (insecure) |
+| `--max-clients` | `8` | Maximum concurrent WebSocket streams (1–64); extra connections receive `503` JSON |
 | `--fps` | `5` | Frames per second (1–30) |
 | `--quality` | `70` | JPEG quality (1–100) |
 | `--monitor` | `0` | Monitor index |
@@ -70,12 +88,15 @@ With file transfer:
 
 ## HTTP API
 
-All `/api/*` endpoints accept the shared token as `?token=...` or the `X-API-Token` header. When a token is configured, requests without a valid token receive `401` JSON. Clipboard endpoints return `403` JSON unless `--allow-clipboard` is set; file endpoints return `403` JSON unless `--allow-files` is set. Errors use `{"error": "..."}`.
+When a token is configured, `/api/status`, `/api/monitors`, `/api/clipboard`, `/api/files` and `/ws` require it. Send the token as `?token=...`, the `X-API-Token` header, or `Authorization: Bearer <token>`; tokens are compared in constant time. Requests without a valid token receive `401` JSON. `/health` and `/` are public so the viewer can load and connect with the token from its URL. Clipboard endpoints return `403` JSON unless `--allow-clipboard` is set; file endpoints return `403` JSON unless `--allow-files` is set. Errors use `{"error": "..."}`.
+
+Every response includes `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store` and `Content-Security-Policy: default-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; frame-ancestors 'none'`.
 
 | Method | Path | Description |
 | --- | --- | --- |
-| `GET` | `/health` | Health check: `{"status":"ok"}` |
-| `GET` | `/api/monitors` | Monitor list and server defaults: `{"monitors":[{"index","name","width","height","primary"}],"defaults":{"monitor","fps","quality"}}` (no token required) |
+| `GET` | `/health` | Public health check: `{"status":"ok"}` |
+| `GET` | `/api/status` | Authenticated server status: `{"version":"1.0.0","uptime_seconds":N,"active_clients":N,"max_clients":N}` |
+| `GET` | `/api/monitors` | Monitor list and server defaults: `{"monitors":[{"index","name","width","height","primary"}],"defaults":{"monitor","fps","quality"}}` (token required when configured) |
 | `GET` | `/api/clipboard` | Read the host clipboard: `{"text":"..."}` |
 | `POST` | `/api/clipboard` | Set the host clipboard from `{"text":"..."}` (max 1 MiB) |
 | `GET` | `/api/files` | List visible files sorted by name: `{"files":[{"name","size","modified"}]}`; `modified` is Unix time in seconds |
@@ -92,28 +113,34 @@ File API details:
 
 ## How it works
 
-1. The browser opens `/` and loads `/api/monitors`; the **Monitor / FPS / Quality** controls connect to `/ws?token=...&monitor=...&fps=...&quality=...` and reconnect on **Apply**.
-2. The server validates the query (monitor >= 0, fps 1–30, quality 1–100; invalid values return `400`) and sends binary JPEG frames from the selected monitor.
-3. The browser updates an `<img>` element using blob URLs.
-4. With control enabled, click, scroll and key events (including modifiers and special keys) are sent as JSON and injected using normalized coordinates.
-5. With clipboard enabled, the viewer's **Get clipboard** button calls `GET /api/clipboard`, shows the text in the viewer textarea and tries to copy it to the browser clipboard. **Send clipboard** calls `POST /api/clipboard` with `{"text": "..."}` to update the host clipboard. Both endpoints accept the shared token as `?token=...` or `X-API-Token`, return `403` when `--allow-clipboard` is off, and reject clipboard text larger than 1 MiB with `413`.
+1. The browser opens `/` and loads `/api/monitors` with the token (`X-API-Token` header and `?token=` query when present); the **Monitor / FPS / Quality** controls connect to `/ws?token=...&monitor=...&fps=...&quality=...` and reconnect on **Apply**. **Fullscreen** toggles fullscreen mode for the viewer.
+2. The server validates the token and query (monitor >= 0, fps 1–30, quality 1–100; invalid values return `400`), enforces `--max-clients` (returning `503` JSON when full), and sends binary JPEG frames from the selected monitor. Each accepted connection reserves a client slot that is released when either the send or receive task ends and the other task is aborted.
+3. The browser updates an `<img>` element using blob URLs. Native image dragging is disabled with `draggable="false"`.
+4. With control enabled, left click, double-click, drag, right-click, scroll and key events (including modifiers and special keys) are sent as JSON and injected using normalized coordinates. Single clicks are debounced briefly so double-clicks can be sent as a single `click` event with `count: 2`. Pointer drags past a 6 px threshold send a `drag` event (`x1`,`y1`,`x2`,`y2`), which is injected as a left press, move and release; the following click is suppressed. Right-click, scroll, keyboard, clipboard and file controls keep their existing behavior.
+5. With clipboard enabled, the viewer's **Get clipboard** button calls `GET /api/clipboard`, shows the text in the viewer textarea and tries to copy it to the browser clipboard. **Send clipboard** calls `POST /api/clipboard` with `{"text": "..."}` to update the host clipboard. Both endpoints accept the shared token as `?token=...`, `X-API-Token` or `Authorization: Bearer`, return `403` when `--allow-clipboard` is off, and reject clipboard text larger than 1 MiB with `413`.
 6. With file transfer enabled, the viewer's **Files** panel loads `GET /api/files`. **Upload** sends the selected file as raw bytes to `POST /api/files?name=...` and asks for confirmation before retrying with `overwrite=true` on `409`. File names link to `GET /api/files/{name}` with the token included, and **Delete** calls `DELETE /api/files/{name}`. The list refreshes after each operation, and when the endpoints return `403` the panel shows the error message.
 
 The `/ws` query parameters are optional; omitted values fall back to the server-wide `--monitor`, `--fps` and `--quality` defaults.
 
 ## Security
 
+- **Startup bind safeguard:** without a token, the server only binds loopback addresses (`127.0.0.0/8`, `localhost`, `::1`). Binding a non-loopback address without a token is refused at startup; pass `--token`/`PEERSCREEN_TOKEN` or explicitly opt in with `--allow-insecure`.
+- **Token authentication:** the shared token is compared in constant time and accepted via `?token=...`, `X-API-Token` or `Authorization: Bearer <token>`. It protects `/ws`, `/api/status`, `/api/monitors`, `/api/clipboard` and `/api/files`; `/health` remains public. Prefer headers for programmatic clients and avoid exposing token-bearing URLs in logs or browser history.
+- **Security headers:** every response includes `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store` and a restrictive `Content-Security-Policy` allowing only the built-in viewer assets (`default-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; frame-ancestors 'none'`).
+- **Resource limits:** `--max-clients` caps concurrent WebSocket streams at 1–64 (default 8). Connections over the limit receive `503` JSON, and slots are released automatically when a stream ends.
 - Read-only unless `--allow-control` is passed.
 - Clipboard access is disabled unless `--allow-clipboard` is passed. Clipboard contents are sensitive and may include passwords, tokens or personal data; enable it only for trusted clients.
 - File transfer is disabled unless `--allow-files` is passed. File names are validated, and resolved paths are canonicalized and must remain inside `--files-dir`, so path traversal and symlink escapes are rejected. Hidden files and non-regular files are excluded from listings, uploads are capped at 25 MiB, and uploaded content is never logged.
-- The shared token is the only authentication and protects `/ws`, `/api/clipboard` and `/api/files`; use TLS/VPN and do not expose publicly without protection.
+- There is no built-in TLS. Use a VPN, Tailscale or a TLS-terminating reverse proxy on untrusted networks, and do not expose the server publicly without protection; this is especially important with `--allow-insecure`.
 - Input injection, clipboard writes and file uploads/deletes affect the host machine directly.
 
 ## Limitations
 
-- No WebRTC, H.264/HEVC, audio or virtual displays.
+- No built-in TLS, WebRTC, H.264/HEVC, audio or virtual displays.
 - Clipboard sync is text-only; images are not supported.
 - File transfer stores files flat in a single directory, accepts only raw request bodies (no multipart form uploads) and has no resumable, chunked or background transfers; the whole upload is buffered in memory up to 25 MiB.
+- Input injection supports click counts 1–3 and drags as a single press, move and release between two points; there is no path interpolation or multi-step drag.
+- Single shared token only, with no per-user accounts, rate limiting or audit log; concurrent streams are capped at 64.
 - No Tailscale integration or NAT traversal; use LAN/VPN/TLS for remote access.
 - Desktop capture, input injection and system clipboard access are platform-dependent.
 
@@ -121,8 +148,9 @@ The `/ws` query parameters are optional; omitted values fall back to the server-
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy --all-targets -- -D warnings
-cargo test
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
+cargo build --release --locked
 ```
 
 ## License
