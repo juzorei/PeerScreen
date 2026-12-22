@@ -5,6 +5,7 @@ mod web;
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
+use std::path::PathBuf;
 use std::sync::Arc;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -48,6 +49,12 @@ struct ServeArgs {
     /// Allow reading and writing the host clipboard from the browser (disabled by default).
     #[arg(long)]
     allow_clipboard: bool,
+    /// Allow listing, uploading, downloading and deleting files via /api/files (disabled by default).
+    #[arg(long)]
+    allow_files: bool,
+    /// Directory used to store files when --allow-files is enabled.
+    #[arg(long, default_value = "peerscreen-files")]
+    files_dir: PathBuf,
 }
 
 #[tokio::main]
@@ -60,11 +67,21 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Command::Serve(args) => {
+            if args.allow_files {
+                std::fs::create_dir_all(&args.files_dir).with_context(|| {
+                    format!(
+                        "failed to create files directory {}",
+                        args.files_dir.display()
+                    )
+                })?;
+            }
             let state = web::AppState {
                 token: args.token.filter(|token| !token.is_empty()),
                 allow_control: args.allow_control,
                 allow_clipboard: args.allow_clipboard,
                 clipboard: Arc::new(clipboard::SystemClipboard::new()),
+                allow_files: args.allow_files,
+                files_dir: args.files_dir,
                 fps: args.fps.clamp(1, 30),
                 quality: args.quality.clamp(1, 100),
                 monitor: args.monitor,
@@ -73,10 +90,11 @@ async fn main() -> Result<()> {
                 .await
                 .with_context(|| format!("failed to bind {}", args.listen))?;
             info!(
-                "PeerScreen listening on http://{} (control={}, clipboard={})",
+                "PeerScreen listening on http://{} (control={}, clipboard={}, files={})",
                 listener.local_addr()?,
                 state.allow_control,
-                state.allow_clipboard
+                state.allow_clipboard,
+                state.allow_files
             );
             axum::serve(listener, web::router(state))
                 .with_graceful_shutdown(async {

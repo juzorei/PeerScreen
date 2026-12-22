@@ -1,23 +1,32 @@
 use crate::capture::capture_jpeg;
 use crate::clipboard::Clipboard;
 use crate::input::{inject, InputEvent};
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::rejection::BytesRejection;
 use axum::extract::ws::{Message, WebSocket};
-use axum::extract::{Query, State, WebSocketUpgrade};
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State, WebSocketUpgrade};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
+use tokio::fs::OpenOptions;
+use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 
 /// Maximum clipboard text size accepted by `POST /api/clipboard`.
 const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
+
+/// Maximum file size accepted by `POST /api/files`.
+const MAX_FILE_SIZE: usize = 25 * 1024 * 1024;
+
+/// Maximum file name length (in characters) accepted by the file API.
+const MAX_FILE_NAME_LEN: usize = 128;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -25,6 +34,8 @@ pub struct AppState {
     pub allow_control: bool,
     pub allow_clipboard: bool,
     pub clipboard: Arc<dyn Clipboard>,
+    pub allow_files: bool,
+    pub files_dir: PathBuf,
     pub fps: u32,
     pub quality: u8,
     pub monitor: usize,
@@ -36,16 +47,30 @@ struct TokenQuery {
 }
 
 #[derive(Debug, Deserialize)]
+struct FileUploadQuery {
+    token: Option<String>,
+    name: Option<String>,
+    #[serde(default)]
+    overwrite: bool,
+}
+
+#[derive(Debug, Deserialize)]
 struct ClipboardRequest {
     text: String,
 }
 
 pub fn router(state: AppState) -> Router {
+    let files_routes = Router::new()
+        .route("/api/files", get(list_files).post(upload_file))
+        .route("/api/files/{name}", get(download_file).delete(delete_file))
+        .layer(DefaultBodyLimit::max(MAX_FILE_SIZE));
+
     Router::new()
         .route("/", get(index))
         .route("/health", get(health))
         .route("/ws", get(ws_handler))
         .route("/api/clipboard", get(get_clipboard).post(post_clipboard))
+        .merge(files_routes)
         .with_state(state)
 }
 
@@ -70,10 +95,10 @@ fn header_token(headers: &HeaderMap) -> Option<&str> {
         .and_then(|value| value.to_str().ok())
 }
 
-fn request_authorized(state: &AppState, query: &TokenQuery, headers: &HeaderMap) -> bool {
+fn request_authorized(state: &AppState, query_token: Option<&str>, headers: &HeaderMap) -> bool {
     match &state.token {
         Some(expected) => {
-            query.token.as_deref() == Some(expected.as_str())
+            query_token == Some(expected.as_str())
                 || header_token(headers) == Some(expected.as_str())
         }
         None => true,
@@ -91,12 +116,36 @@ fn clipboard_disabled() -> Response {
     )
 }
 
+fn files_disabled() -> Response {
+    api_error(
+        StatusCode::FORBIDDEN,
+        "file transfer is disabled; start the server with --allow-files",
+    )
+}
+
+fn authorize_files(
+    state: &AppState,
+    query_token: Option<&str>,
+    headers: &HeaderMap,
+) -> Result<(), Response> {
+    if !request_authorized(state, query_token, headers) {
+        return Err(api_error(
+            StatusCode::UNAUTHORIZED,
+            "invalid or missing token",
+        ));
+    }
+    if !state.allow_files {
+        return Err(files_disabled());
+    }
+    Ok(())
+}
+
 async fn get_clipboard(
     Query(query): Query<TokenQuery>,
     headers: HeaderMap,
     State(state): State<AppState>,
 ) -> Response {
-    if !request_authorized(&state, &query, &headers) {
+    if !request_authorized(&state, query.token.as_deref(), &headers) {
         return api_error(StatusCode::UNAUTHORIZED, "invalid or missing token");
     }
     if !state.allow_clipboard {
@@ -122,7 +171,7 @@ async fn post_clipboard(
     State(state): State<AppState>,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
-    if !request_authorized(&state, &query, &headers) {
+    if !request_authorized(&state, query.token.as_deref(), &headers) {
         return api_error(StatusCode::UNAUTHORIZED, "invalid or missing token");
     }
     if !state.allow_clipboard {
@@ -153,6 +202,376 @@ async fn post_clipboard(
         Err(err) => api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("clipboard task failed: {err}"),
+        ),
+    }
+}
+
+fn is_reserved_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end();
+    let upper = stem.to_ascii_uppercase();
+    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        return true;
+    }
+    upper.len() == 4
+        && (upper.starts_with("COM") || upper.starts_with("LPT"))
+        && matches!(upper.as_bytes()[3], b'1'..=b'9')
+}
+
+/// Validates a user-supplied file name without touching the filesystem.
+///
+/// Only plain ASCII names are accepted. Path separators, traversal sequences,
+/// leading dots (hidden files) and control characters are rejected.
+fn validate_file_name(name: &str) -> Result<(), String> {
+    let char_count = name.chars().count();
+    if char_count == 0 || char_count > MAX_FILE_NAME_LEN {
+        return Err(format!(
+            "file name must be 1..={MAX_FILE_NAME_LEN} characters"
+        ));
+    }
+    if name.starts_with('.') {
+        return Err("file name must not start with '.'".to_owned());
+    }
+    if name.contains("..") {
+        return Err("file name must not contain '..'".to_owned());
+    }
+    if name.trim() != name {
+        return Err("file name must not start or end with whitespace".to_owned());
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ' '))
+    {
+        return Err(
+            "file name may contain only ASCII letters, digits, '.', '_', '-' and spaces".to_owned(),
+        );
+    }
+    if is_reserved_device_name(name) {
+        return Err("file name is reserved on this platform".to_owned());
+    }
+    Ok(())
+}
+
+/// Validates an upload name and payload size.
+fn validate_upload(name: &str, size: usize) -> Result<(), (StatusCode, String)> {
+    validate_file_name(name).map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    if size > MAX_FILE_SIZE {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("file exceeds {MAX_FILE_SIZE} bytes"),
+        ));
+    }
+    Ok(())
+}
+
+/// Resolves an existing regular file inside the configured files directory.
+///
+/// The name is validated first, then both the directory and the file are
+/// canonicalized and checked to ensure the target stays inside the directory.
+async fn resolve_existing_file(state: &AppState, name: &str) -> Result<PathBuf, Response> {
+    validate_file_name(name).map_err(|message| api_error(StatusCode::BAD_REQUEST, message))?;
+    let dir = match tokio::fs::canonicalize(&state.files_dir).await {
+        Ok(dir) => dir,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(api_error(StatusCode::NOT_FOUND, "file not found"));
+        }
+        Err(err) => {
+            return Err(api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to resolve files directory: {err}"),
+            ));
+        }
+    };
+    let target = match tokio::fs::canonicalize(dir.join(name)).await {
+        Ok(target) => target,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(api_error(StatusCode::NOT_FOUND, "file not found"));
+        }
+        Err(err) => {
+            return Err(api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to resolve file: {err}"),
+            ));
+        }
+    };
+    if !target.starts_with(&dir) {
+        return Err(api_error(StatusCode::BAD_REQUEST, "invalid file name"));
+    }
+    let metadata = match tokio::fs::metadata(&target).await {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(api_error(StatusCode::NOT_FOUND, "file not found"));
+        }
+        Err(err) => {
+            return Err(api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to read file metadata: {err}"),
+            ));
+        }
+    };
+    if !metadata.is_file() {
+        return Err(api_error(StatusCode::NOT_FOUND, "file not found"));
+    }
+    Ok(target)
+}
+
+async fn list_files(
+    Query(query): Query<TokenQuery>,
+    headers: HeaderMap,
+    State(state): State<AppState>,
+) -> Response {
+    if let Err(response) = authorize_files(&state, query.token.as_deref(), &headers) {
+        return response;
+    }
+    if let Err(err) = tokio::fs::create_dir_all(&state.files_dir).await {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to prepare files directory: {err}"),
+        );
+    }
+    let dir = match tokio::fs::canonicalize(&state.files_dir).await {
+        Ok(dir) => dir,
+        Err(err) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to resolve files directory: {err}"),
+            );
+        }
+    };
+    let mut entries = match tokio::fs::read_dir(&dir).await {
+        Ok(entries) => entries,
+        Err(err) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to list files: {err}"),
+            );
+        }
+    };
+    let mut files: Vec<(String, u64, u64)> = Vec::new();
+    loop {
+        let entry = match entries.next_entry().await {
+            Ok(Some(entry)) => entry,
+            Ok(None) => break,
+            Err(err) => {
+                return api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to list files: {err}"),
+                );
+            }
+        };
+        let name = match entry.file_name().into_string() {
+            Ok(name) => name,
+            Err(_) => continue,
+        };
+        if name.starts_with('.') || validate_file_name(&name).is_err() {
+            continue;
+        }
+        let file_type = match entry.file_type().await {
+            Ok(file_type) => file_type,
+            Err(_) => continue,
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        let metadata = match entry.metadata().await {
+            Ok(metadata) => metadata,
+            Err(_) => continue,
+        };
+        let modified = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
+        files.push((name, metadata.len(), modified));
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let files: Vec<Value> = files
+        .into_iter()
+        .map(|(name, size, modified)| {
+            json!({
+                "name": name,
+                "size": size,
+                "modified": modified,
+            })
+        })
+        .collect();
+    Json(json!({ "files": files })).into_response()
+}
+
+async fn download_file(
+    Query(query): Query<TokenQuery>,
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
+    if let Err(response) = authorize_files(&state, query.token.as_deref(), &headers) {
+        return response;
+    }
+    let path = match resolve_existing_file(&state, &name).await {
+        Ok(path) => path,
+        Err(response) => return response,
+    };
+    let bytes = match tokio::fs::read(&path).await {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to read file: {err}"),
+            );
+        }
+    };
+    let response = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{name}\""),
+        )
+        .body(Body::from(bytes));
+    match response {
+        Ok(response) => response,
+        Err(_) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "failed to build download response",
+        ),
+    }
+}
+
+async fn upload_file(
+    Query(query): Query<FileUploadQuery>,
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    if let Err(response) = authorize_files(&state, query.token.as_deref(), &headers) {
+        return response;
+    }
+    let body = match body {
+        Ok(body) => body,
+        Err(rejection) => {
+            if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                return api_error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    format!("file exceeds {MAX_FILE_SIZE} bytes"),
+                );
+            }
+            return api_error(rejection.status(), rejection.body_text());
+        }
+    };
+    let Some(name) = query.name.as_deref() else {
+        return api_error(StatusCode::BAD_REQUEST, "missing 'name' query parameter");
+    };
+    if let Err((status, message)) = validate_upload(name, body.len()) {
+        return api_error(status, message);
+    }
+    if let Err(err) = tokio::fs::create_dir_all(&state.files_dir).await {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to prepare files directory: {err}"),
+        );
+    }
+    let dir = match tokio::fs::canonicalize(&state.files_dir).await {
+        Ok(dir) => dir,
+        Err(err) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to resolve files directory: {err}"),
+            );
+        }
+    };
+    let target = dir.join(name);
+    if !target.starts_with(&dir) {
+        return api_error(StatusCode::BAD_REQUEST, "invalid file name");
+    }
+    let exists = match tokio::fs::symlink_metadata(&target).await {
+        Ok(metadata) => {
+            if !metadata.is_file() {
+                return api_error(StatusCode::BAD_REQUEST, "target is not a regular file");
+            }
+            match tokio::fs::canonicalize(&target).await {
+                Ok(canonical) if canonical.starts_with(&dir) => true,
+                Ok(_) => return api_error(StatusCode::BAD_REQUEST, "invalid file name"),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+                Err(err) => {
+                    return api_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("failed to resolve file: {err}"),
+                    );
+                }
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to inspect target file: {err}"),
+            );
+        }
+    };
+    if exists && !query.overwrite {
+        return api_error(
+            StatusCode::CONFLICT,
+            format!("file '{name}' already exists; pass overwrite=true to replace it"),
+        );
+    }
+    let mut options = OpenOptions::new();
+    options.write(true);
+    if exists {
+        options.create(true).truncate(true);
+    } else {
+        options.create_new(true);
+    }
+    let mut file = match options.open(&target).await {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            return api_error(
+                StatusCode::CONFLICT,
+                format!("file '{name}' already exists; pass overwrite=true to replace it"),
+            );
+        }
+        Err(err) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to create file: {err}"),
+            );
+        }
+    };
+    if let Err(err) = file.write_all(&body).await {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to write file: {err}"),
+        );
+    }
+    if let Err(err) = file.flush().await {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to flush file: {err}"),
+        );
+    }
+    Json(json!({ "status": "ok", "name": name, "size": body.len() })).into_response()
+}
+
+async fn delete_file(
+    Query(query): Query<TokenQuery>,
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
+    if let Err(response) = authorize_files(&state, query.token.as_deref(), &headers) {
+        return response;
+    }
+    let path = match resolve_existing_file(&state, &name).await {
+        Ok(path) => path,
+        Err(response) => return response,
+    };
+    match tokio::fs::remove_file(&path).await {
+        Ok(()) => Json(json!({ "status": "deleted" })).into_response(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            api_error(StatusCode::NOT_FOUND, "file not found")
+        }
+        Err(err) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to delete file: {err}"),
         ),
     }
 }
@@ -262,6 +681,13 @@ const INDEX_HTML: &str = r##"<!doctype html>
   button { background: #1f2937; color: #e5edff; border: 1px solid #2f3d5c; border-radius: 6px; padding: 6px 10px; cursor: pointer; font: inherit; }
   button:hover { background: #27344a; }
   #clipboard-status { color: #93a4c3; font-size: 12px; }
+  #files { padding: 10px 16px; background: #0d1526; border-bottom: 1px solid #22304d; display: flex; flex-direction: column; gap: 8px; }
+  .files-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  #files input[type=file] { color: #93a4c3; max-width: 100%; }
+  #files-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; max-height: 160px; overflow: auto; }
+  #files-list li { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  #files-list a { color: #8ab4ff; overflow-wrap: anywhere; }
+  .file-meta { color: #93a4c3; font-size: 12px; }
   main { flex: 1; display: flex; align-items: center; justify-content: center; padding: 12px; }
   img { max-width: 100%; max-height: calc(100vh - 200px); image-rendering: auto; border-radius: 8px; border: 1px solid #22304d; background: #000; outline: none; }
   #status { color: #93a4c3; font-size: 12px; }
@@ -280,6 +706,15 @@ const INDEX_HTML: &str = r##"<!doctype html>
     <button id="clipboard-send" type="button">Send clipboard</button>
     <span id="clipboard-status" class="pill">clipboard idle</span>
   </div>
+</section>
+<section id="files" aria-label="Files">
+  <div class="files-actions">
+    <input id="file-input" type="file" aria-label="File to upload">
+    <button id="file-upload" type="button">Upload</button>
+    <button id="files-refresh" type="button">Refresh</button>
+    <span id="files-status" class="pill">files idle</span>
+  </div>
+  <ul id="files-list"></ul>
 </section>
 <main>
   <img id="screen" alt="Remote screen" tabindex="0">
@@ -314,7 +749,7 @@ img.addEventListener('click', (event) => { const p = normalized(event); send({ t
 img.addEventListener('contextmenu', (event) => { event.preventDefault(); const p = normalized(event); send({ type: 'click', x: p.x, y: p.y, button: 'right' }); });
 img.addEventListener('wheel', (event) => { event.preventDefault(); send({ type: 'scroll', dy: -event.deltaY / 100 }); }, { passive: false });
 window.addEventListener('keydown', (event) => {
-  if (event.target && event.target.closest && event.target.closest('#clipboard')) return;
+  if (event.target && event.target.closest && event.target.closest('#clipboard, #files')) return;
   if (event.key.length === 1 || event.key.length > 1) {
     const modifiers = [];
     if (event.ctrlKey) modifiers.push('ctrl');
@@ -378,6 +813,129 @@ clipboardSend.addEventListener('click', async () => {
     setClipboardStatus('send failed: ' + err.message);
   }
 });
+const fileInput = document.getElementById('file-input');
+const fileUpload = document.getElementById('file-upload');
+const filesRefresh = document.getElementById('files-refresh');
+const filesStatus = document.getElementById('files-status');
+const filesList = document.getElementById('files-list');
+function setFilesStatus(text) { filesStatus.textContent = text; }
+function fileHeaders(extra) {
+  const headers = Object.assign({}, extra || {});
+  if (token) headers['X-API-Token'] = token;
+  return headers;
+}
+function filesUrl(path, query) {
+  const params = new URLSearchParams();
+  if (token) params.set('token', token);
+  if (query) {
+    for (const key of Object.keys(query)) params.set(key, query[key]);
+  }
+  const qs = params.toString();
+  return '/api/files' + path + (qs ? '?' + qs : '');
+}
+async function filesFailure(response) {
+  let message = 'HTTP ' + response.status;
+  try {
+    const data = await response.json();
+    if (data && typeof data.error === 'string') message = data.error;
+  } catch (_) {}
+  return message;
+}
+function formatSize(bytes) {
+  if (bytes < 1024) return bytes + ' B';
+  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KiB';
+  return (bytes / (1024 * 1024)).toFixed(1) + ' MiB';
+}
+function renderFiles(files) {
+  filesList.textContent = '';
+  if (!files.length) {
+    const empty = document.createElement('li');
+    empty.className = 'file-meta';
+    empty.textContent = 'No files yet';
+    filesList.appendChild(empty);
+    return;
+  }
+  for (const file of files) {
+    const item = document.createElement('li');
+    const link = document.createElement('a');
+    link.href = filesUrl('/' + encodeURIComponent(file.name));
+    link.setAttribute('download', file.name);
+    link.textContent = file.name;
+    const meta = document.createElement('span');
+    meta.className = 'file-meta';
+    const modified = typeof file.modified === 'number' ? new Date(file.modified * 1000).toLocaleString() : '';
+    meta.textContent = formatSize(file.size) + (modified ? ' · ' + modified : '');
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.textContent = 'Delete';
+    del.addEventListener('click', () => deleteFile(file.name));
+    item.appendChild(link);
+    item.appendChild(meta);
+    item.appendChild(del);
+    filesList.appendChild(item);
+  }
+}
+async function refreshFiles() {
+  try {
+    const response = await fetch(filesUrl(''), { headers: fileHeaders() });
+    if (!response.ok) {
+      filesList.textContent = '';
+      setFilesStatus('files unavailable: ' + await filesFailure(response));
+      return;
+    }
+    const data = await response.json();
+    renderFiles(Array.isArray(data.files) ? data.files : []);
+    setFilesStatus('files loaded');
+  } catch (err) {
+    setFilesStatus('list failed: ' + err.message);
+  }
+}
+async function uploadFile(overwrite) {
+  const file = fileInput.files && fileInput.files[0];
+  if (!file) { setFilesStatus('choose a file first'); return; }
+  setFilesStatus('uploading ' + file.name + '...');
+  try {
+    const query = { name: file.name };
+    if (overwrite) query.overwrite = 'true';
+    const response = await fetch(filesUrl('', query), {
+      method: 'POST',
+      headers: fileHeaders({ 'Content-Type': 'application/octet-stream' }),
+      body: file,
+    });
+    if (response.status === 409 && !overwrite) {
+      if (window.confirm('"' + file.name + '" already exists. Overwrite it?')) {
+        await uploadFile(true);
+      } else {
+        setFilesStatus('upload cancelled: file exists');
+      }
+      return;
+    }
+    if (!response.ok) { setFilesStatus('upload failed: ' + await filesFailure(response)); return; }
+    const data = await response.json();
+    setFilesStatus('uploaded ' + (data.name || file.name));
+    fileInput.value = '';
+    await refreshFiles();
+  } catch (err) {
+    setFilesStatus('upload failed: ' + err.message);
+  }
+}
+async function deleteFile(name) {
+  setFilesStatus('deleting ' + name + '...');
+  try {
+    const response = await fetch(filesUrl('/' + encodeURIComponent(name)), {
+      method: 'DELETE',
+      headers: fileHeaders(),
+    });
+    if (!response.ok) { setFilesStatus('delete failed: ' + await filesFailure(response)); return; }
+    setFilesStatus('deleted ' + name);
+    await refreshFiles();
+  } catch (err) {
+    setFilesStatus('delete failed: ' + err.message);
+  }
+}
+fileUpload.addEventListener('click', () => uploadFile(false));
+filesRefresh.addEventListener('click', () => refreshFiles());
+refreshFiles();
 </script>
 </body>
 </html>
@@ -397,6 +955,8 @@ mod tests {
             allow_control: false,
             allow_clipboard: false,
             clipboard: Arc::new(MemoryClipboard::new()),
+            allow_files: false,
+            files_dir: PathBuf::from("peerscreen-files"),
             fps: 1,
             quality: 50,
             monitor: 0,
@@ -413,6 +973,8 @@ mod tests {
             allow_control: false,
             allow_clipboard,
             clipboard: clipboard.clone(),
+            allow_files: false,
+            files_dir: PathBuf::from("peerscreen-files"),
             fps: 1,
             quality: 50,
             monitor: 0,
