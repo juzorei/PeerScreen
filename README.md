@@ -21,6 +21,7 @@ Browser-based remote screen viewer over WebSocket. A Rust server captures a moni
 - Optional mouse click/move, scroll, Unicode characters, special keys (Enter, Backspace, arrows, F1–F12) and modifier shortcuts (Ctrl/Shift/Alt/Meta) via `enigo`.
 - Optional text clipboard sync between the host and the browser via `/api/clipboard` and viewer buttons (`--allow-clipboard`).
 - Optional file transfer via `/api/files` and the viewer **Files** panel: list, upload raw bytes up to 25 MiB, download and delete files inside a configurable directory (`--allow-files`, `--files-dir`).
+- Monitor list via `/api/monitors`; per-connection `monitor`, `fps` and `quality` overrides with viewer controls.
 - Shared token authentication and `/health` endpoint.
 
 ## Quick start
@@ -74,6 +75,7 @@ All `/api/*` endpoints accept the shared token as `?token=...` or the `X-API-Tok
 | Method | Path | Description |
 | --- | --- | --- |
 | `GET` | `/health` | Health check: `{"status":"ok"}` |
+| `GET` | `/api/monitors` | Monitor list and server defaults: `{"monitors":[{"index","name","width","height","primary"}],"defaults":{"monitor","fps","quality"}}` (no token required) |
 | `GET` | `/api/clipboard` | Read the host clipboard: `{"text":"..."}` |
 | `POST` | `/api/clipboard` | Set the host clipboard from `{"text":"..."}` (max 1 MiB) |
 | `GET` | `/api/files` | List visible files sorted by name: `{"files":[{"name","size","modified"}]}`; `modified` is Unix time in seconds |
@@ -90,12 +92,14 @@ File API details:
 
 ## How it works
 
-1. The browser opens `/` and connects to `/ws?token=...`.
-2. The server captures the selected monitor and sends binary JPEG frames.
+1. The browser opens `/` and loads `/api/monitors`; the **Monitor / FPS / Quality** controls connect to `/ws?token=...&monitor=...&fps=...&quality=...` and reconnect on **Apply**.
+2. The server validates the query (monitor >= 0, fps 1–30, quality 1–100; invalid values return `400`) and sends binary JPEG frames from the selected monitor.
 3. The browser updates an `<img>` element using blob URLs.
 4. With control enabled, click, scroll and key events (including modifiers and special keys) are sent as JSON and injected using normalized coordinates.
 5. With clipboard enabled, the viewer's **Get clipboard** button calls `GET /api/clipboard`, shows the text in the viewer textarea and tries to copy it to the browser clipboard. **Send clipboard** calls `POST /api/clipboard` with `{"text": "..."}` to update the host clipboard. Both endpoints accept the shared token as `?token=...` or `X-API-Token`, return `403` when `--allow-clipboard` is off, and reject clipboard text larger than 1 MiB with `413`.
 6. With file transfer enabled, the viewer's **Files** panel loads `GET /api/files`. **Upload** sends the selected file as raw bytes to `POST /api/files?name=...` and asks for confirmation before retrying with `overwrite=true` on `409`. File names link to `GET /api/files/{name}` with the token included, and **Delete** calls `DELETE /api/files/{name}`. The list refreshes after each operation, and when the endpoints return `403` the panel shows the error message.
+
+The `/ws` query parameters are optional; omitted values fall back to the server-wide `--monitor`, `--fps` and `--quality` defaults.
 
 ## Security
 
