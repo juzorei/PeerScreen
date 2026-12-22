@@ -4,8 +4,11 @@ use crate::input::{inject, InputEvent};
 use axum::body::{Body, Bytes};
 use axum::extract::rejection::BytesRejection;
 use axum::extract::ws::{Message, WebSocket};
-use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State, WebSocketUpgrade};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::extract::{
+    DefaultBodyLimit, Path as AxumPath, Query, Request as AxumRequest, State, WebSocketUpgrade,
+};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
@@ -13,8 +16,9 @@ use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio::fs::OpenOptions;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
@@ -39,6 +43,9 @@ pub struct AppState {
     pub fps: u32,
     pub quality: u8,
     pub monitor: usize,
+    pub max_clients: usize,
+    pub active_clients: Arc<AtomicUsize>,
+    pub started: Instant,
 }
 
 #[derive(Debug, Deserialize)]
@@ -108,18 +115,66 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(index))
         .route("/health", get(health))
+        .route("/api/status", get(get_status))
         .route("/api/monitors", get(get_monitors))
         .route("/ws", get(ws_handler))
         .route("/api/clipboard", get(get_clipboard).post(post_clipboard))
         .merge(files_routes)
+        .layer(middleware::from_fn(security_headers))
         .with_state(state)
+}
+
+async fn security_headers(request: AxumRequest, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; frame-ancestors 'none'",
+        ),
+    );
+    response
 }
 
 async fn health() -> Json<Value> {
     Json(json!({ "status": "ok" }))
 }
 
-async fn get_monitors(State(state): State<AppState>) -> Json<Value> {
+async fn get_status(
+    Query(query): Query<TokenQuery>,
+    headers: HeaderMap,
+    State(state): State<AppState>,
+) -> Response {
+    if !request_authorized(&state, query.token.as_deref(), &headers) {
+        return api_error(StatusCode::UNAUTHORIZED, "invalid or missing token");
+    }
+    Json(json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "uptime_seconds": state.started.elapsed().as_secs(),
+        "active_clients": state.active_clients.load(Ordering::SeqCst),
+        "max_clients": state.max_clients,
+    }))
+    .into_response()
+}
+
+async fn get_monitors(
+    Query(query): Query<TokenQuery>,
+    headers: HeaderMap,
+    State(state): State<AppState>,
+) -> Response {
+    if !request_authorized(&state, query.token.as_deref(), &headers) {
+        return api_error(StatusCode::UNAUTHORIZED, "invalid or missing token");
+    }
     match list_monitors() {
         Ok(monitors) => Json(json!({
             "monitors": monitors,
@@ -128,7 +183,8 @@ async fn get_monitors(State(state): State<AppState>) -> Json<Value> {
                 "fps": state.fps.clamp(1, 30),
                 "quality": state.quality.clamp(1, 100),
             }
-        })),
+        }))
+        .into_response(),
         Err(err) => Json(json!({
             "monitors": [],
             "defaults": {
@@ -137,7 +193,8 @@ async fn get_monitors(State(state): State<AppState>) -> Json<Value> {
                 "quality": state.quality.clamp(1, 100),
             },
             "error": err.to_string(),
-        })),
+        }))
+        .into_response(),
     }
 }
 
@@ -145,32 +202,54 @@ async fn index() -> Html<&'static str> {
     Html(INDEX_HTML)
 }
 
-fn token_matches(state: &AppState, token: Option<&str>) -> bool {
-    match &state.token {
-        Some(expected) => token == Some(expected.as_str()),
-        None => true,
+fn constant_time_eq(left: &str, right: &str) -> bool {
+    let left = left.as_bytes();
+    let right = right.as_bytes();
+    let mut diff = left.len() ^ right.len();
+    let len = left.len().max(right.len());
+    for index in 0..len {
+        let a = left.get(index).copied().unwrap_or(0);
+        let b = right.get(index).copied().unwrap_or(0);
+        diff |= usize::from(a ^ b);
     }
+    diff == 0
 }
 
 #[cfg(test)]
 fn token_ok(state: &AppState, query: &TokenQuery) -> bool {
-    token_matches(state, query.token.as_deref())
+    request_authorized(state, query.token.as_deref(), &HeaderMap::new())
 }
 
-fn header_token(headers: &HeaderMap) -> Option<&str> {
-    headers
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, token) = value.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = token.trim();
+    if token.is_empty() {
+        None
+    } else {
+        Some(token)
+    }
+}
+
+fn header_tokens(headers: &HeaderMap) -> impl Iterator<Item = &str> {
+    let api_token = headers
         .get("x-api-token")
         .and_then(|value| value.to_str().ok())
+        .filter(|token| !token.is_empty());
+    api_token.into_iter().chain(bearer_token(headers))
 }
 
 fn request_authorized(state: &AppState, query_token: Option<&str>, headers: &HeaderMap) -> bool {
-    match &state.token {
-        Some(expected) => {
-            query_token == Some(expected.as_str())
-                || header_token(headers) == Some(expected.as_str())
-        }
-        None => true,
-    }
+    let Some(expected) = state.token.as_deref() else {
+        return true;
+    };
+    query_token
+        .into_iter()
+        .chain(header_tokens(headers))
+        .any(|candidate| constant_time_eq(candidate, expected))
 }
 
 fn api_error(status: StatusCode, message: impl Into<String>) -> Response {
@@ -644,22 +723,78 @@ async fn delete_file(
     }
 }
 
+#[derive(Debug)]
+struct ClientGuard {
+    active: Arc<AtomicUsize>,
+}
+
+impl Drop for ClientGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn try_acquire_client(state: &AppState) -> Option<ClientGuard> {
+    let max = state.max_clients.max(1);
+    loop {
+        let current = state.active_clients.load(Ordering::SeqCst);
+        if current >= max {
+            return None;
+        }
+        if state
+            .active_clients
+            .compare_exchange(current, current + 1, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            return Some(ClientGuard {
+                active: Arc::clone(&state.active_clients),
+            });
+        }
+    }
+}
+
+/// Authorizes a WebSocket request, resolves stream settings and reserves a client slot.
+fn prepare_ws(
+    state: &AppState,
+    query: &WsQuery,
+    headers: &HeaderMap,
+) -> Result<(StreamSettings, ClientGuard), Response> {
+    if !request_authorized(state, query.token.as_deref(), headers) {
+        return Err(api_error(
+            StatusCode::UNAUTHORIZED,
+            "invalid or missing token",
+        ));
+    }
+    let settings = resolve_settings(state, query)
+        .map_err(|message| api_error(StatusCode::BAD_REQUEST, message))?;
+    let guard = try_acquire_client(state).ok_or_else(|| {
+        api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "maximum number of concurrent clients reached",
+        )
+    })?;
+    Ok((settings, guard))
+}
+
 async fn ws_handler(
     Query(query): Query<WsQuery>,
+    headers: HeaderMap,
     State(state): State<AppState>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    if !token_matches(&state, query.token.as_deref()) {
-        return (StatusCode::UNAUTHORIZED, "invalid or missing token").into_response();
-    }
-    let settings = match resolve_settings(&state, &query) {
-        Ok(settings) => settings,
-        Err(message) => return (StatusCode::BAD_REQUEST, message).into_response(),
+    let (settings, guard) = match prepare_ws(&state, &query, &headers) {
+        Ok(prepared) => prepared,
+        Err(response) => return response,
     };
-    ws.on_upgrade(move |socket| handle_socket(socket, state, settings))
+    ws.on_upgrade(move |socket| handle_socket(socket, state, settings, guard))
 }
 
-async fn handle_socket(socket: WebSocket, state: AppState, settings: StreamSettings) {
+async fn handle_socket(
+    socket: WebSocket,
+    state: AppState,
+    settings: StreamSettings,
+    _guard: ClientGuard,
+) {
     let (mut sender, mut receiver) = socket.split();
     let dims = Arc::new(Mutex::new((1u32, 1u32)));
     let dims_send = dims.clone();
@@ -669,7 +804,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, settings: StreamSetti
     let monitor = settings.monitor;
     let allow_control = state.allow_control;
 
-    let send_task = tokio::spawn(async move {
+    let mut send_task = tokio::spawn(async move {
         let _ = sender
             .send(Message::Text(
                 if allow_control {
@@ -711,7 +846,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, settings: StreamSetti
         }
     });
 
-    let recv_task = tokio::spawn(async move {
+    let mut recv_task = tokio::spawn(async move {
         while let Some(Ok(message)) = receiver.next().await {
             if let Message::Text(text) = message {
                 if !allow_control {
@@ -731,8 +866,14 @@ async fn handle_socket(socket: WebSocket, state: AppState, settings: StreamSetti
     });
 
     tokio::select! {
-        _ = send_task => {},
-        _ = recv_task => {},
+        _ = &mut send_task => {
+            recv_task.abort();
+            let _ = recv_task.await;
+        }
+        _ = &mut recv_task => {
+            send_task.abort();
+            let _ = send_task.await;
+        }
     }
 }
 
@@ -764,7 +905,7 @@ const INDEX_HTML: &str = r##"<!doctype html>
   .stream-controls label { color: #93a4c3; font-size: 12px; display: flex; gap: 4px; align-items: center; }
   .stream-controls select, .stream-controls input { background: #0b1020; color: #e5edff; border: 1px solid #22304d; border-radius: 6px; padding: 4px 6px; font: inherit; width: auto; }
   main { flex: 1; display: flex; align-items: center; justify-content: center; padding: 12px; }
-  img { max-width: 100%; max-height: calc(100vh - 200px); image-rendering: auto; border-radius: 8px; border: 1px solid #22304d; background: #000; outline: none; }
+  img { max-width: 100%; max-height: calc(100vh - 200px); image-rendering: auto; border-radius: 8px; border: 1px solid #22304d; background: #000; outline: none; user-select: none; touch-action: none; }
   #status { color: #93a4c3; font-size: 12px; }
   .pill { padding: 3px 8px; border-radius: 999px; background: #1f2937; }
 </style>
@@ -777,6 +918,7 @@ const INDEX_HTML: &str = r##"<!doctype html>
     <label>FPS <input id="fps-input" type="number" min="1" max="30" step="1" value="5" aria-label="FPS"></label>
     <label>Quality <input id="quality-input" type="number" min="1" max="100" step="1" value="70" aria-label="JPEG quality"></label>
     <button id="apply-stream" type="button">Apply</button>
+    <button id="fullscreen" type="button">Fullscreen</button>
   </div>
   <span id="status" class="pill">connecting…</span>
 </header>
@@ -798,7 +940,7 @@ const INDEX_HTML: &str = r##"<!doctype html>
   <ul id="files-list"></ul>
 </section>
 <main>
-  <img id="screen" alt="Remote screen" tabindex="0">
+  <img id="screen" alt="Remote screen" tabindex="0" draggable="false">
 </main>
 <script>
 const params = new URLSearchParams(location.search);
@@ -809,6 +951,7 @@ const monitorSelect = document.getElementById('monitor-select');
 const fpsInput = document.getElementById('fps-input');
 const qualityInput = document.getElementById('quality-input');
 const applyStream = document.getElementById('apply-stream');
+const fullscreenButton = document.getElementById('fullscreen');
 let lastUrl = null;
 let ws = null;
 let settings = { monitor: 0, fps: 5, quality: 70 };
@@ -846,7 +989,9 @@ function connect() {
 function send(obj) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj)); }
 async function loadMonitors() {
   try {
-    const response = await fetch('/api/monitors');
+    const monitorUrl = '/api/monitors' + (token ? '?token=' + encodeURIComponent(token) : '');
+    const monitorHeaders = token ? { 'X-API-Token': token } : {};
+    const response = await fetch(monitorUrl, { headers: monitorHeaders });
     if (!response.ok) return;
     const data = await response.json();
     if (data.defaults) {
@@ -885,12 +1030,54 @@ applyStream.addEventListener('click', () => {
   settings = { monitor, fps, quality };
   connect();
 });
+fullscreenButton.addEventListener('click', async () => {
+  try {
+    if (document.fullscreenElement) await document.exitFullscreen();
+    else await document.documentElement.requestFullscreen();
+  } catch (_) {}
+});
 loadMonitors().then(connect);
 function normalized(event) {
   const rect = img.getBoundingClientRect();
   return { x: (event.clientX - rect.left) / Math.max(rect.width, 1), y: (event.clientY - rect.top) / Math.max(rect.height, 1) };
 }
-img.addEventListener('click', (event) => { const p = normalized(event); send({ type: 'click', x: p.x, y: p.y, button: 'left' }); });
+let clickTimer = null;
+let dragStart = null;
+let suppressClickUntil = 0;
+img.addEventListener('click', (event) => {
+  if (Date.now() < suppressClickUntil) { event.preventDefault(); return; }
+  const p = normalized(event);
+  if (clickTimer) clearTimeout(clickTimer);
+  clickTimer = setTimeout(() => {
+    clickTimer = null;
+    send({ type: 'click', x: p.x, y: p.y, button: 'left' });
+  }, 180);
+});
+img.addEventListener('dblclick', (event) => {
+  event.preventDefault();
+  if (clickTimer) { clearTimeout(clickTimer); clickTimer = null; }
+  const p = normalized(event);
+  send({ type: 'click', x: p.x, y: p.y, button: 'left', count: 2 });
+});
+img.addEventListener('pointerdown', (event) => {
+  if (event.button !== 0) return;
+  dragStart = normalized(event);
+  if (img.setPointerCapture) { try { img.setPointerCapture(event.pointerId); } catch (_) {} }
+});
+img.addEventListener('pointerup', (event) => {
+  if (!dragStart || event.button !== 0) return;
+  const start = dragStart;
+  dragStart = null;
+  const end = normalized(event);
+  const rect = img.getBoundingClientRect();
+  const distance = Math.hypot((end.x - start.x) * rect.width, (end.y - start.y) * rect.height);
+  if (distance >= 6) {
+    if (clickTimer) { clearTimeout(clickTimer); clickTimer = null; }
+    suppressClickUntil = Date.now() + 300;
+    send({ type: 'drag', x1: start.x, y1: start.y, x2: end.x, y2: end.y });
+  }
+});
+img.addEventListener('pointercancel', () => { dragStart = null; });
 img.addEventListener('contextmenu', (event) => { event.preventDefault(); const p = normalized(event); send({ type: 'click', x: p.x, y: p.y, button: 'right' }); });
 img.addEventListener('wheel', (event) => { event.preventDefault(); send({ type: 'scroll', dy: -event.deltaY / 100 }); }, { passive: false });
 window.addEventListener('keydown', (event) => {
@@ -1108,6 +1295,9 @@ mod tests {
             fps: 1,
             quality: 50,
             monitor: 0,
+            max_clients: 8,
+            active_clients: Arc::new(AtomicUsize::new(0)),
+            started: Instant::now(),
         }
     }
 
@@ -1126,6 +1316,9 @@ mod tests {
             fps: 1,
             quality: 50,
             monitor: 0,
+            max_clients: 8,
+            active_clients: Arc::new(AtomicUsize::new(0)),
+            started: Instant::now(),
         }
     }
 
@@ -1207,6 +1400,9 @@ mod tests {
             fps: 1,
             quality: 50,
             monitor: 0,
+            max_clients: 8,
+            active_clients: Arc::new(AtomicUsize::new(0)),
+            started: Instant::now(),
         }
     }
 
@@ -1221,6 +1417,21 @@ mod tests {
             builder = builder.header("X-API-Token", token);
         }
         builder.body(body.into()).unwrap()
+    }
+
+    fn bearer_request(
+        method: &str,
+        uri: &str,
+        token: &str,
+        body: impl Into<Body>,
+    ) -> Request<Body> {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("Authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(body.into())
+            .unwrap()
     }
 
     #[tokio::test]
@@ -1272,6 +1483,249 @@ mod tests {
             ..state
         };
         assert!(token_ok(&open, &TokenQuery { token: None }));
+    }
+
+    #[test]
+    fn auth_helpers_compare_and_extract_tokens() {
+        assert!(constant_time_eq("secret", "secret"));
+        assert!(!constant_time_eq("secret", "secre"));
+        assert!(!constant_time_eq("secret", "secreT"));
+        assert!(!constant_time_eq("", "secret"));
+        assert!(!constant_time_eq("secret", ""));
+        assert!(constant_time_eq("", ""));
+        assert!(constant_time_eq("tökén", "tökén"));
+
+        let state = test_state();
+        let mut headers = HeaderMap::new();
+        assert!(!request_authorized(&state, None, &headers));
+        assert!(request_authorized(&state, Some("secret"), &headers));
+        assert!(!request_authorized(&state, Some("wrong"), &headers));
+
+        headers.insert("x-api-token", HeaderValue::from_static("secret"));
+        assert!(request_authorized(&state, None, &headers));
+        headers.insert("x-api-token", HeaderValue::from_static("wrong"));
+        assert!(!request_authorized(&state, None, &headers));
+
+        headers.remove("x-api-token");
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer secret"),
+        );
+        assert!(request_authorized(&state, None, &headers));
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("bearer secret"),
+        );
+        assert!(request_authorized(&state, None, &headers));
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer wrong"),
+        );
+        assert!(!request_authorized(&state, None, &headers));
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Basic secret"),
+        );
+        assert!(!request_authorized(&state, None, &headers));
+        headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer "));
+        assert!(!request_authorized(&state, None, &headers));
+        headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer"));
+        assert!(!request_authorized(&state, None, &headers));
+
+        // Either a valid X-API-Token or a valid Bearer token authorizes the request.
+        headers.insert("x-api-token", HeaderValue::from_static("wrong"));
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer secret"),
+        );
+        assert!(request_authorized(&state, None, &headers));
+
+        let open = AppState {
+            token: None,
+            ..test_state()
+        };
+        assert!(request_authorized(&open, None, &HeaderMap::new()));
+    }
+
+    fn assert_security_headers(headers: &HeaderMap, label: &str) {
+        let expected = [
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::X_FRAME_OPTIONS, "DENY"),
+            (header::REFERRER_POLICY, "no-referrer"),
+            (header::CACHE_CONTROL, "no-store"),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; frame-ancestors 'none'",
+            ),
+        ];
+        for (name, value) in expected {
+            assert_eq!(
+                headers.get(&name).and_then(|value| value.to_str().ok()),
+                Some(value),
+                "{label}: unexpected {name}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn security_headers_are_applied_to_responses() {
+        let app = router(test_state());
+        let cases = [
+            ("GET", "/health", StatusCode::OK),
+            ("GET", "/", StatusCode::OK),
+            ("GET", "/api/status", StatusCode::UNAUTHORIZED),
+            ("GET", "/api/monitors?token=secret", StatusCode::OK),
+            ("GET", "/api/status?token=secret", StatusCode::OK),
+            ("GET", "/api/does-not-exist", StatusCode::NOT_FOUND),
+        ];
+        for (method, uri, status) in cases {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status, "{method} {uri}");
+            assert_security_headers(response.headers(), &format!("{method} {uri}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn status_endpoint_requires_token_and_reports_server_state() {
+        let mut state = test_state();
+        state.max_clients = 4;
+        state.active_clients.store(2, Ordering::SeqCst);
+        state.started = Instant::now() - Duration::from_secs(10);
+        let app = router(state.clone());
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(json_body(response).await["error"].is_string());
+
+        for uri in ["/api/status?token=wrong", "/api/status"] {
+            let mut builder = Request::builder().uri(uri);
+            if uri == "/api/status" {
+                builder = builder.header("X-API-Token", "wrong");
+            }
+            let response = app
+                .clone()
+                .oneshot(builder.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{uri}");
+        }
+
+        let cases = [
+            ("/api/status?token=secret", None),
+            ("/api/status", Some(("X-API-Token", "secret"))),
+            ("/api/status", Some(("Authorization", "Bearer secret"))),
+            ("/api/status", Some(("Authorization", "bearer secret"))),
+        ];
+        for (uri, header) in cases {
+            let mut builder = Request::builder().uri(uri);
+            if let Some((name, value)) = header {
+                builder = builder.header(name, value);
+            }
+            let response = app
+                .clone()
+                .oneshot(builder.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{uri} {header:?}");
+            let body = json_body(response).await;
+            assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
+            assert!(body["uptime_seconds"].as_u64().unwrap() >= 5);
+            assert_eq!(body["active_clients"], 2);
+            assert_eq!(body["max_clients"], 4);
+        }
+
+        // Health remains public even when a token is configured.
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(json_body(response).await, json!({ "status": "ok" }));
+    }
+
+    #[tokio::test]
+    async fn bearer_authorization_works_across_protected_endpoints() {
+        let dir = TestFilesDir::new();
+        let memory = Arc::new(MemoryClipboard::with_text("host secret"));
+        let state = AppState {
+            token: Some("secret".into()),
+            allow_clipboard: true,
+            clipboard: memory.clone(),
+            allow_files: true,
+            files_dir: dir.files().to_path_buf(),
+            ..test_state()
+        };
+        let app = router(state);
+
+        let cases = [
+            ("GET", "/api/status", Body::empty()),
+            ("GET", "/api/monitors", Body::empty()),
+            ("GET", "/api/clipboard", Body::empty()),
+            (
+                "POST",
+                "/api/clipboard",
+                Body::from(r#"{"text":"via bearer"}"#),
+            ),
+            ("GET", "/api/files", Body::empty()),
+            (
+                "POST",
+                "/api/files?name=bearer.txt",
+                Body::from("uploaded with bearer"),
+            ),
+            ("GET", "/api/files/bearer.txt", Body::empty()),
+        ];
+        for (method, uri, body) in cases {
+            let response = app
+                .clone()
+                .oneshot(bearer_request(method, uri, "secret", body))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{method} {uri}");
+        }
+        assert_eq!(memory.current().as_deref(), Some("via bearer"));
+        assert_eq!(
+            std::fs::read_to_string(dir.files().join("bearer.txt")).unwrap(),
+            "uploaded with bearer"
+        );
+
+        for auth in ["Bearer wrong", "Basic secret", "Bearer"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/status")
+                        .header("Authorization", auth)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{auth}");
+        }
     }
 
     #[tokio::test]
@@ -1545,6 +1999,38 @@ mod tests {
         assert!(INDEX_HTML.contains("/api/files"));
         assert!(INDEX_HTML.contains("overwrite"));
         assert!(INDEX_HTML.contains("params.set('token', token)"));
+    }
+
+    #[test]
+    fn index_has_double_click_drag_and_fullscreen_controls() {
+        assert!(INDEX_HTML.contains("id=\"fullscreen\""));
+        assert!(INDEX_HTML.contains("Fullscreen"));
+        assert!(INDEX_HTML.contains("requestFullscreen"));
+        assert!(INDEX_HTML.contains("exitFullscreen"));
+        assert!(INDEX_HTML.contains("draggable=\"false\""));
+        assert!(INDEX_HTML.contains("touch-action: none"));
+        assert!(INDEX_HTML.contains("addEventListener('dblclick'"));
+        assert!(INDEX_HTML.contains("count: 2"));
+        assert!(INDEX_HTML.contains("clickTimer"));
+        assert!(INDEX_HTML.contains("setTimeout"));
+        assert!(INDEX_HTML.contains("clearTimeout"));
+        assert!(INDEX_HTML.contains("addEventListener('pointerdown'"));
+        assert!(INDEX_HTML.contains("addEventListener('pointerup'"));
+        assert!(INDEX_HTML.contains("addEventListener('pointercancel'"));
+        assert!(INDEX_HTML.contains("setPointerCapture"));
+        assert!(INDEX_HTML.contains("distance >= 6"));
+        assert!(INDEX_HTML.contains("suppressClickUntil"));
+        assert!(INDEX_HTML.contains("type: 'drag'"));
+        assert!(INDEX_HTML.contains("x1: start.x, y1: start.y, x2: end.x, y2: end.y"));
+        // Existing interactions remain wired up.
+        assert!(INDEX_HTML.contains("button: 'right'"));
+        assert!(INDEX_HTML.contains("addEventListener('wheel'"));
+        assert!(INDEX_HTML.contains("addEventListener('keydown'"));
+        assert!(INDEX_HTML.contains("type: 'key'"));
+        assert!(INDEX_HTML.contains("type: 'scroll'"));
+        // The viewer authenticates monitor discovery with the token.
+        assert!(INDEX_HTML.contains("monitorHeaders"));
+        assert!(INDEX_HTML.contains("'X-API-Token': token"));
     }
 
     #[test]
@@ -2261,14 +2747,148 @@ mod tests {
         }
     }
 
+    #[test]
+    fn client_limiter_enforces_max_and_releases_on_drop() {
+        let mut state = test_state();
+        state.max_clients = 2;
+        assert_eq!(state.active_clients.load(Ordering::SeqCst), 0);
+
+        let first = try_acquire_client(&state).expect("first client");
+        assert_eq!(state.active_clients.load(Ordering::SeqCst), 1);
+        let second = try_acquire_client(&state).expect("second client");
+        assert_eq!(state.active_clients.load(Ordering::SeqCst), 2);
+        assert!(try_acquire_client(&state).is_none());
+        assert_eq!(state.active_clients.load(Ordering::SeqCst), 2);
+
+        drop(first);
+        assert_eq!(state.active_clients.load(Ordering::SeqCst), 1);
+        let third = try_acquire_client(&state).expect("slot freed by drop");
+        assert_eq!(state.active_clients.load(Ordering::SeqCst), 2);
+
+        drop(second);
+        drop(third);
+        assert_eq!(state.active_clients.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn client_limiter_clamps_zero_to_one() {
+        let mut state = test_state();
+        state.max_clients = 0;
+        let guard = try_acquire_client(&state).expect("first client within clamped limit");
+        assert_eq!(state.active_clients.load(Ordering::SeqCst), 1);
+        assert!(try_acquire_client(&state).is_none());
+        drop(guard);
+        assert_eq!(state.active_clients.load(Ordering::SeqCst), 0);
+    }
+
     #[tokio::test]
-    async fn monitors_endpoint_and_viewer_controls_work() {
+    async fn websocket_preparation_rejects_unauthorized_and_over_limit_clients() {
+        let mut state = test_state();
+        state.max_clients = 1;
+        let query = |token: Option<&str>, fps: Option<i64>| WsQuery {
+            token: token.map(str::to_owned),
+            monitor: None,
+            fps,
+            quality: None,
+        };
+        let no_headers = HeaderMap::new();
+
+        let response = prepare_ws(&state, &query(None, None), &no_headers).unwrap_err();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(json_body(response).await["error"].is_string());
+
+        let response = prepare_ws(&state, &query(Some("wrong"), None), &no_headers).unwrap_err();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let mut wrong_bearer = HeaderMap::new();
+        wrong_bearer.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer wrong"),
+        );
+        let response = prepare_ws(&state, &query(None, None), &wrong_bearer).unwrap_err();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let response =
+            prepare_ws(&state, &query(Some("secret"), Some(99)), &no_headers).unwrap_err();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(json_body(response).await["error"].is_string());
+
+        let (settings, guard) = prepare_ws(&state, &query(Some("secret"), Some(10)), &no_headers)
+            .expect("first client should be accepted");
+        assert_eq!(settings.fps, 10);
+        assert_eq!(state.active_clients.load(Ordering::SeqCst), 1);
+
+        let response = prepare_ws(&state, &query(Some("secret"), None), &no_headers).unwrap_err();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = json_body(response).await;
+        assert!(body["error"].as_str().unwrap().contains("concurrent"));
+        assert_eq!(state.active_clients.load(Ordering::SeqCst), 1);
+
+        // Bearer auth is checked before the client limit and reaches the limiter.
+        let mut bearer = HeaderMap::new();
+        bearer.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer secret"),
+        );
+        let response = prepare_ws(&state, &query(None, None), &bearer).unwrap_err();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        drop(guard);
+        assert_eq!(state.active_clients.load(Ordering::SeqCst), 0);
+
+        let (_, replacement) =
+            prepare_ws(&state, &query(None, None), &bearer).expect("slot freed after guard drop");
+        assert_eq!(state.active_clients.load(Ordering::SeqCst), 1);
+        drop(replacement);
+        assert_eq!(state.active_clients.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn monitors_endpoint_requires_token_and_viewer_controls_work() {
         let app = router(test_state());
         let response = app
             .clone()
             .oneshot(
                 Request::builder()
                     .uri("/api/monitors")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(json_body(response).await["error"].is_string());
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/monitors?token=wrong")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/monitors")
+                    .header("X-API-Token", "wrong")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/monitors?token=secret")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -2282,6 +2902,48 @@ mod tests {
         assert_eq!(body["defaults"]["monitor"], 0);
 
         let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/monitors")
+                    .header("Authorization", "Bearer secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/monitors")
+                    .header("X-API-Token", "secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let open = router(AppState {
+            token: None,
+            ..test_state()
+        });
+        let response = open
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/monitors")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = open
             .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
             .await
             .unwrap();
@@ -2295,5 +2957,6 @@ mod tests {
         assert!(html.contains("quality-input"));
         assert!(html.contains("apply-stream"));
         assert!(html.contains("/api/monitors"));
+        assert!(html.contains("'X-API-Token': token"));
     }
 }
