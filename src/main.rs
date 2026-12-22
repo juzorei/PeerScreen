@@ -1,9 +1,11 @@
 mod capture;
+mod clipboard;
 mod input;
 mod web;
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
+use std::sync::Arc;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
@@ -43,6 +45,9 @@ struct ServeArgs {
     /// Allow mouse/keyboard input injection from the browser (read-only by default).
     #[arg(long)]
     allow_control: bool,
+    /// Allow reading and writing the host clipboard from the browser (disabled by default).
+    #[arg(long)]
+    allow_clipboard: bool,
 }
 
 #[tokio::main]
@@ -58,6 +63,8 @@ async fn main() -> Result<()> {
             let state = web::AppState {
                 token: args.token.filter(|token| !token.is_empty()),
                 allow_control: args.allow_control,
+                allow_clipboard: args.allow_clipboard,
+                clipboard: Arc::new(clipboard::SystemClipboard::new()),
                 fps: args.fps.clamp(1, 30),
                 quality: args.quality.clamp(1, 100),
                 monitor: args.monitor,
@@ -66,9 +73,10 @@ async fn main() -> Result<()> {
                 .await
                 .with_context(|| format!("failed to bind {}", args.listen))?;
             info!(
-                "PeerScreen listening on http://{} (control={})",
+                "PeerScreen listening on http://{} (control={}, clipboard={})",
                 listener.local_addr()?,
-                state.allow_control
+                state.allow_control,
+                state.allow_clipboard
             );
             axum::serve(listener, web::router(state))
                 .with_graceful_shutdown(async {

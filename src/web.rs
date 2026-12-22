@@ -1,8 +1,11 @@
 use crate::capture::capture_jpeg;
+use crate::clipboard::Clipboard;
 use crate::input::{inject, InputEvent};
+use axum::body::Bytes;
+use axum::extract::rejection::BytesRejection;
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{Query, State, WebSocketUpgrade};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
@@ -13,10 +16,15 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
 
+/// Maximum clipboard text size accepted by `POST /api/clipboard`.
+const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
+
 #[derive(Clone)]
 pub struct AppState {
     pub token: Option<String>,
     pub allow_control: bool,
+    pub allow_clipboard: bool,
+    pub clipboard: Arc<dyn Clipboard>,
     pub fps: u32,
     pub quality: u8,
     pub monitor: usize,
@@ -27,11 +35,17 @@ struct TokenQuery {
     token: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct ClipboardRequest {
+    text: String,
+}
+
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(index))
         .route("/health", get(health))
         .route("/ws", get(ws_handler))
+        .route("/api/clipboard", get(get_clipboard).post(post_clipboard))
         .with_state(state)
 }
 
@@ -47,6 +61,99 @@ fn token_ok(state: &AppState, query: &TokenQuery) -> bool {
     match &state.token {
         Some(expected) => query.token.as_deref() == Some(expected.as_str()),
         None => true,
+    }
+}
+
+fn header_token(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get("x-api-token")
+        .and_then(|value| value.to_str().ok())
+}
+
+fn request_authorized(state: &AppState, query: &TokenQuery, headers: &HeaderMap) -> bool {
+    match &state.token {
+        Some(expected) => {
+            query.token.as_deref() == Some(expected.as_str())
+                || header_token(headers) == Some(expected.as_str())
+        }
+        None => true,
+    }
+}
+
+fn api_error(status: StatusCode, message: impl Into<String>) -> Response {
+    (status, Json(json!({ "error": message.into() }))).into_response()
+}
+
+fn clipboard_disabled() -> Response {
+    api_error(
+        StatusCode::FORBIDDEN,
+        "clipboard access is disabled; start the server with --allow-clipboard",
+    )
+}
+
+async fn get_clipboard(
+    Query(query): Query<TokenQuery>,
+    headers: HeaderMap,
+    State(state): State<AppState>,
+) -> Response {
+    if !request_authorized(&state, &query, &headers) {
+        return api_error(StatusCode::UNAUTHORIZED, "invalid or missing token");
+    }
+    if !state.allow_clipboard {
+        return clipboard_disabled();
+    }
+    let clipboard = state.clipboard.clone();
+    match tokio::task::spawn_blocking(move || clipboard.get_text()).await {
+        Ok(Ok(text)) => Json(json!({ "text": text })).into_response(),
+        Ok(Err(err)) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to read clipboard: {err:#}"),
+        ),
+        Err(err) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("clipboard task failed: {err}"),
+        ),
+    }
+}
+
+async fn post_clipboard(
+    Query(query): Query<TokenQuery>,
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    if !request_authorized(&state, &query, &headers) {
+        return api_error(StatusCode::UNAUTHORIZED, "invalid or missing token");
+    }
+    if !state.allow_clipboard {
+        return clipboard_disabled();
+    }
+    let body = match body {
+        Ok(body) => body,
+        Err(rejection) => return api_error(rejection.status(), rejection.body_text()),
+    };
+    let payload: ClipboardRequest = match serde_json::from_slice(&body) {
+        Ok(payload) => payload,
+        Err(err) => return api_error(StatusCode::BAD_REQUEST, format!("invalid JSON body: {err}")),
+    };
+    if payload.text.len() > MAX_CLIPBOARD_BYTES {
+        return api_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("clipboard text exceeds {MAX_CLIPBOARD_BYTES} bytes"),
+        );
+    }
+    let clipboard = state.clipboard.clone();
+    let text = payload.text;
+    match tokio::task::spawn_blocking(move || clipboard.set_text(&text)).await {
+        Ok(Ok(())) => Json(json!({ "status": "ok" })).into_response(),
+        Ok(Err(err)) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to write clipboard: {err:#}"),
+        ),
+        Err(err) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("clipboard task failed: {err}"),
+        ),
     }
 }
 
@@ -220,6 +327,8 @@ mod tests {
         AppState {
             token: Some("secret".into()),
             allow_control: false,
+            allow_clipboard: false,
+            clipboard: Arc::new(crate::clipboard::testing::MemoryClipboard::new()),
             fps: 1,
             quality: 50,
             monitor: 0,
