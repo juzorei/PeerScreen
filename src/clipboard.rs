@@ -63,29 +63,53 @@ impl Clipboard for SystemClipboard {
 #[cfg(test)]
 pub(crate) mod testing {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     /// In-memory backend for tests; never touches the real system clipboard.
     #[derive(Default)]
     pub(crate) struct MemoryClipboard {
         text: Mutex<Option<String>>,
+        fail_get: AtomicBool,
+        fail_set: AtomicBool,
     }
 
     impl MemoryClipboard {
         pub(crate) fn new() -> Self {
             Self::default()
         }
+
+        pub(crate) fn with_text(text: &str) -> Self {
+            Self {
+                text: Mutex::new(Some(text.to_owned())),
+                ..Self::default()
+            }
+        }
+
+        pub(crate) fn set_fail_get(&self, fail: bool) {
+            self.fail_get.store(fail, Ordering::SeqCst);
+        }
+
+        pub(crate) fn set_fail_set(&self, fail: bool) {
+            self.fail_set.store(fail, Ordering::SeqCst);
+        }
+
+        pub(crate) fn current(&self) -> Option<String> {
+            self.text.lock().expect("clipboard text lock").clone()
+        }
     }
 
     impl Clipboard for MemoryClipboard {
         fn get_text(&self) -> Result<String> {
-            self.text
-                .lock()
-                .expect("clipboard text lock")
-                .clone()
-                .ok_or_else(|| anyhow!("clipboard is empty"))
+            if self.fail_get.load(Ordering::SeqCst) {
+                anyhow::bail!("clipboard is unavailable");
+            }
+            self.current().ok_or_else(|| anyhow!("clipboard is empty"))
         }
 
         fn set_text(&self, text: &str) -> Result<()> {
+            if self.fail_set.load(Ordering::SeqCst) {
+                anyhow::bail!("clipboard is busy");
+            }
             *self.text.lock().expect("clipboard text lock") = Some(text.to_owned());
             Ok(())
         }

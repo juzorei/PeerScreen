@@ -386,6 +386,7 @@ clipboardSend.addEventListener('click', async () => {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clipboard::testing::MemoryClipboard;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use tower::ServiceExt;
@@ -395,11 +396,57 @@ mod tests {
             token: Some("secret".into()),
             allow_control: false,
             allow_clipboard: false,
-            clipboard: Arc::new(crate::clipboard::testing::MemoryClipboard::new()),
+            clipboard: Arc::new(MemoryClipboard::new()),
             fps: 1,
             quality: 50,
             monitor: 0,
         }
+    }
+
+    fn clipboard_state(
+        token: Option<&str>,
+        allow_clipboard: bool,
+        clipboard: &Arc<MemoryClipboard>,
+    ) -> AppState {
+        AppState {
+            token: token.map(str::to_owned),
+            allow_control: false,
+            allow_clipboard,
+            clipboard: clipboard.clone(),
+            fps: 1,
+            quality: 50,
+            monitor: 0,
+        }
+    }
+
+    fn clipboard_get_request(uri: &str, token_header: Option<&str>) -> Request<Body> {
+        let mut builder = Request::builder().uri(uri);
+        if let Some(token) = token_header {
+            builder = builder.header("X-API-Token", token);
+        }
+        builder.body(Body::empty()).unwrap()
+    }
+
+    fn clipboard_post_request(
+        uri: &str,
+        token_header: Option<&str>,
+        body: impl Into<Body>,
+    ) -> Request<Body> {
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", "application/json");
+        if let Some(token) = token_header {
+            builder = builder.header("X-API-Token", token);
+        }
+        builder.body(body.into()).unwrap()
+    }
+
+    async fn json_body(response: Response) -> Value {
+        let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
+            .await
+            .expect("failed to read response body");
+        serde_json::from_slice(&bytes).expect("response body is not JSON")
     }
 
     #[tokio::test]
@@ -451,5 +498,261 @@ mod tests {
             ..state
         };
         assert!(token_ok(&open, &TokenQuery { token: None }));
+    }
+
+    #[tokio::test]
+    async fn clipboard_endpoints_require_token() {
+        let memory = Arc::new(MemoryClipboard::with_text("host secret"));
+        let app = router(clipboard_state(Some("secret"), true, &memory));
+
+        let response = app
+            .clone()
+            .oneshot(clipboard_get_request("/api/clipboard", None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(json_body(response).await["error"].is_string());
+
+        let response = app
+            .clone()
+            .oneshot(clipboard_get_request("/api/clipboard?token=wrong", None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let response = app
+            .clone()
+            .oneshot(clipboard_get_request("/api/clipboard", Some("wrong")))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let response = app
+            .clone()
+            .oneshot(clipboard_post_request(
+                "/api/clipboard",
+                None,
+                r#"{"text":"intruder"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(memory.current().as_deref(), Some("host secret"));
+
+        let response = app
+            .clone()
+            .oneshot(clipboard_get_request("/api/clipboard?token=secret", None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = app
+            .clone()
+            .oneshot(clipboard_get_request("/api/clipboard", Some("secret")))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = app
+            .clone()
+            .oneshot(clipboard_post_request(
+                "/api/clipboard",
+                Some("secret"),
+                r#"{"text":"via header"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let open = router(clipboard_state(None, true, &memory));
+        let response = open
+            .oneshot(clipboard_get_request("/api/clipboard", None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn clipboard_disabled_returns_forbidden() {
+        let memory = Arc::new(MemoryClipboard::with_text("host secret"));
+        let app = router(clipboard_state(Some("secret"), false, &memory));
+
+        let response = app
+            .clone()
+            .oneshot(clipboard_get_request("/api/clipboard?token=secret", None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body = json_body(response).await;
+        assert!(body["error"].as_str().unwrap().contains("disabled"));
+
+        let response = app
+            .clone()
+            .oneshot(clipboard_post_request(
+                "/api/clipboard?token=secret",
+                None,
+                r#"{"text":"new"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(json_body(response).await["error"].is_string());
+        assert_eq!(memory.current().as_deref(), Some("host secret"));
+
+        // Authentication is still checked before the feature flag.
+        let response = app
+            .oneshot(clipboard_get_request("/api/clipboard", None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn clipboard_roundtrip_with_memory_backend() {
+        let memory = Arc::new(MemoryClipboard::with_text("hello from host"));
+        let app = router(clipboard_state(Some("secret"), true, &memory));
+
+        let response = app
+            .clone()
+            .oneshot(clipboard_get_request("/api/clipboard?token=secret", None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            json_body(response).await,
+            json!({ "text": "hello from host" })
+        );
+
+        let body = serde_json::to_vec(&json!({ "text": "from browser ✓" })).unwrap();
+        let response = app
+            .clone()
+            .oneshot(clipboard_post_request(
+                "/api/clipboard?token=secret",
+                None,
+                body,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(json_body(response).await, json!({ "status": "ok" }));
+        assert_eq!(memory.current().as_deref(), Some("from browser ✓"));
+
+        let response = app
+            .oneshot(clipboard_get_request("/api/clipboard", Some("secret")))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            json_body(response).await,
+            json!({ "text": "from browser ✓" })
+        );
+    }
+
+    #[tokio::test]
+    async fn clipboard_enforces_size_limit() {
+        let memory = Arc::new(MemoryClipboard::with_text("small"));
+        let app = router(clipboard_state(None, true, &memory));
+
+        let too_large = "a".repeat(MAX_CLIPBOARD_BYTES + 1);
+        let body = serde_json::to_vec(&json!({ "text": too_large })).unwrap();
+        let response = app
+            .clone()
+            .oneshot(clipboard_post_request("/api/clipboard", None, body))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(json_body(response).await["error"].is_string());
+        assert_eq!(memory.current().as_deref(), Some("small"));
+
+        let at_limit = "a".repeat(MAX_CLIPBOARD_BYTES);
+        let body = serde_json::to_vec(&json!({ "text": at_limit })).unwrap();
+        let response = app
+            .oneshot(clipboard_post_request("/api/clipboard", None, body))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            memory.current().map(|text| text.len()),
+            Some(MAX_CLIPBOARD_BYTES)
+        );
+    }
+
+    #[tokio::test]
+    async fn clipboard_rejects_invalid_json() {
+        let memory = Arc::new(MemoryClipboard::with_text("keep"));
+        let app = router(clipboard_state(None, true, &memory));
+
+        for body in [
+            "",
+            "not json",
+            "{",
+            r#"{"text": 42}"#,
+            r#"{"other": "value"}"#,
+        ] {
+            let response = app
+                .clone()
+                .oneshot(clipboard_post_request("/api/clipboard", None, body))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "body: {body:?}");
+            assert!(json_body(response).await["error"].is_string());
+        }
+        assert_eq!(memory.current().as_deref(), Some("keep"));
+    }
+
+    #[tokio::test]
+    async fn clipboard_backend_errors_return_500_json() {
+        let memory = Arc::new(MemoryClipboard::with_text("seed"));
+        let app = router(clipboard_state(None, true, &memory));
+
+        memory.set_fail_get(true);
+        let response = app
+            .clone()
+            .oneshot(clipboard_get_request("/api/clipboard", None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(json_body(response).await["error"]
+            .as_str()
+            .unwrap()
+            .contains("failed to read clipboard"));
+        memory.set_fail_get(false);
+
+        memory.set_fail_set(true);
+        let response = app
+            .clone()
+            .oneshot(clipboard_post_request(
+                "/api/clipboard",
+                None,
+                r#"{"text":"nope"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(json_body(response).await["error"]
+            .as_str()
+            .unwrap()
+            .contains("failed to write clipboard"));
+        memory.set_fail_set(false);
+
+        let empty = Arc::new(MemoryClipboard::new());
+        let empty_app = router(clipboard_state(None, true, &empty));
+        let response = empty_app
+            .oneshot(clipboard_get_request("/api/clipboard", None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(json_body(response).await["error"].is_string());
+    }
+
+    #[test]
+    fn index_has_clipboard_controls() {
+        assert!(INDEX_HTML.contains("Get clipboard"));
+        assert!(INDEX_HTML.contains("Send clipboard"));
+        assert!(INDEX_HTML.contains("/api/clipboard"));
+        assert!(INDEX_HTML.contains("X-API-Token"));
+        assert!(INDEX_HTML.contains("navigator.clipboard.writeText"));
+        assert!(INDEX_HTML.contains("id=\"clipboard-text\""));
+        assert!(INDEX_HTML.contains("id=\"clipboard-status\""));
     }
 }
