@@ -1,0 +1,272 @@
+use crate::capture::capture_jpeg;
+use crate::input::{inject, InputEvent};
+use axum::extract::ws::{Message, WebSocket};
+use axum::extract::{Query, State, WebSocketUpgrade};
+use axum::http::StatusCode;
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::Mutex;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub token: Option<String>,
+    pub allow_control: bool,
+    pub fps: u32,
+    pub quality: u8,
+    pub monitor: usize,
+}
+
+#[derive(Debug, Deserialize)]
+struct TokenQuery {
+    token: Option<String>,
+}
+
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/", get(index))
+        .route("/health", get(health))
+        .route("/ws", get(ws_handler))
+        .with_state(state)
+}
+
+async fn health() -> Json<Value> {
+    Json(json!({ "status": "ok" }))
+}
+
+async fn index() -> Html<&'static str> {
+    Html(INDEX_HTML)
+}
+
+fn token_ok(state: &AppState, query: &TokenQuery) -> bool {
+    match &state.token {
+        Some(expected) => query.token.as_deref() == Some(expected.as_str()),
+        None => true,
+    }
+}
+
+async fn ws_handler(
+    Query(query): Query<TokenQuery>,
+    State(state): State<AppState>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if !token_ok(&state, &query) {
+        return (StatusCode::UNAUTHORIZED, "invalid or missing token").into_response();
+    }
+    ws.on_upgrade(move |socket| handle_socket(socket, state))
+}
+
+async fn handle_socket(socket: WebSocket, state: AppState) {
+    let (mut sender, mut receiver) = socket.split();
+    let dims = Arc::new(Mutex::new((1u32, 1u32)));
+    let dims_send = dims.clone();
+    let dims_recv = dims.clone();
+    let fps = state.fps.clamp(1, 30) as u64;
+    let quality = state.quality;
+    let monitor = state.monitor;
+    let allow_control = state.allow_control;
+
+    let send_task = tokio::spawn(async move {
+        let _ = sender
+            .send(Message::Text(
+                if allow_control {
+                    "control:on"
+                } else {
+                    "control:read-only"
+                }
+                .into(),
+            ))
+            .await;
+        let mut interval = tokio::time::interval(Duration::from_millis(1000 / fps));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            let capture = tokio::task::spawn_blocking(move || capture_jpeg(monitor, quality)).await;
+            match capture {
+                Ok(Ok(frame)) => {
+                    *dims_send.lock().await = (frame.width, frame.height);
+                    if sender
+                        .send(Message::Binary(frame.jpeg.into()))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Ok(Err(err)) => {
+                    let _ = sender
+                        .send(Message::Text(format!("capture error: {err}").into()))
+                        .await;
+                }
+                Err(err) => {
+                    let _ = sender
+                        .send(Message::Text(format!("capture task failed: {err}").into()))
+                        .await;
+                    break;
+                }
+            }
+        }
+    });
+
+    let recv_task = tokio::spawn(async move {
+        while let Some(Ok(message)) = receiver.next().await {
+            if let Message::Text(text) = message {
+                if !allow_control {
+                    continue;
+                }
+                match serde_json::from_str::<InputEvent>(&text) {
+                    Ok(event) => {
+                        let (width, height) = *dims_recv.lock().await;
+                        if let Err(err) = inject(&event, width, height) {
+                            tracing::warn!("input injection failed: {err:#}");
+                        }
+                    }
+                    Err(err) => tracing::debug!("ignoring invalid input event: {err}"),
+                }
+            }
+        }
+    });
+
+    tokio::select! {
+        _ = send_task => {},
+        _ = recv_task => {},
+    }
+}
+
+const INDEX_HTML: &str = r##"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PeerScreen</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #0b1020; color: #e5edff; font: 14px/1.4 system-ui, sans-serif; display: flex; flex-direction: column; min-height: 100vh; }
+  header { padding: 10px 16px; background: #121a2e; border-bottom: 1px solid #22304d; display: flex; justify-content: space-between; gap: 12px; align-items: center; }
+  main { flex: 1; display: flex; align-items: center; justify-content: center; padding: 12px; }
+  img { max-width: 100%; max-height: calc(100vh - 90px); image-rendering: auto; border-radius: 8px; border: 1px solid #22304d; background: #000; outline: none; }
+  #status { color: #93a4c3; font-size: 12px; }
+  .pill { padding: 3px 8px; border-radius: 999px; background: #1f2937; }
+</style>
+</head>
+<body>
+<header>
+  <strong>PeerScreen</strong>
+  <span id="status" class="pill">connecting…</span>
+</header>
+<main>
+  <img id="screen" alt="Remote screen" tabindex="0">
+</main>
+<script>
+const params = new URLSearchParams(location.search);
+const token = params.get('token') || '';
+const img = document.getElementById('screen');
+const statusEl = document.getElementById('status');
+let lastUrl = null;
+let wsUrl = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws';
+if (token) wsUrl += '?token=' + encodeURIComponent(token);
+const ws = new WebSocket(wsUrl);
+ws.binaryType = 'blob';
+ws.onopen = () => { statusEl.textContent = 'connected'; };
+ws.onclose = () => { statusEl.textContent = 'disconnected'; };
+ws.onerror = () => { statusEl.textContent = 'connection error'; };
+ws.onmessage = (event) => {
+  if (typeof event.data === 'string') { statusEl.textContent = event.data; return; }
+  const url = URL.createObjectURL(event.data);
+  const old = lastUrl;
+  lastUrl = url;
+  img.src = url;
+  if (old) URL.revokeObjectURL(old);
+};
+function send(obj) { if (ws.readyState === 1) ws.send(JSON.stringify(obj)); }
+function normalized(event) {
+  const rect = img.getBoundingClientRect();
+  return { x: (event.clientX - rect.left) / Math.max(rect.width, 1), y: (event.clientY - rect.top) / Math.max(rect.height, 1) };
+}
+img.addEventListener('click', (event) => { const p = normalized(event); send({ type: 'click', x: p.x, y: p.y, button: 'left' }); });
+img.addEventListener('contextmenu', (event) => { event.preventDefault(); const p = normalized(event); send({ type: 'click', x: p.x, y: p.y, button: 'right' }); });
+img.addEventListener('wheel', (event) => { event.preventDefault(); send({ type: 'scroll', dy: -event.deltaY / 100 }); }, { passive: false });
+window.addEventListener('keydown', (event) => {
+  if (event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey) {
+    send({ type: 'key', key: event.key });
+  }
+});
+</script>
+</body>
+</html>
+"##;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    fn test_state() -> AppState {
+        AppState {
+            token: Some("secret".into()),
+            allow_control: false,
+            fps: 1,
+            quality: 50,
+            monitor: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn health_and_index_work() {
+        let app = router(test_state());
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = app
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 1_000_000)
+            .await
+            .unwrap();
+        let body = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(body.contains("WebSocket"));
+        assert!(body.contains("/ws"));
+    }
+
+    #[test]
+    fn token_validation() {
+        let state = test_state();
+        assert!(!token_ok(&state, &TokenQuery { token: None }));
+        assert!(!token_ok(
+            &state,
+            &TokenQuery {
+                token: Some("wrong".into())
+            }
+        ));
+        assert!(token_ok(
+            &state,
+            &TokenQuery {
+                token: Some("secret".into())
+            }
+        ));
+        let open = AppState {
+            token: None,
+            ..state
+        };
+        assert!(token_ok(&open, &TokenQuery { token: None }));
+    }
+}
