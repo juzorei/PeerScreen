@@ -947,6 +947,9 @@ mod tests {
     use crate::clipboard::testing::MemoryClipboard;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
+    use std::path::Path as StdPath;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::SystemTime;
     use tower::ServiceExt;
 
     fn test_state() -> AppState {
@@ -1009,6 +1012,70 @@ mod tests {
             .await
             .expect("failed to read response body");
         serde_json::from_slice(&bytes).expect("response body is not JSON")
+    }
+
+    struct TestFilesDir {
+        root: PathBuf,
+        files: PathBuf,
+    }
+
+    impl TestFilesDir {
+        fn new() -> Self {
+            static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+            let id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0);
+            let root = std::env::temp_dir().join(format!(
+                "peerscreen-files-test-{}-{nanos}-{id}",
+                std::process::id()
+            ));
+            let files = root.join("files");
+            std::fs::create_dir_all(&files).expect("create temp files dir");
+            Self { root, files }
+        }
+
+        fn root(&self) -> &StdPath {
+            &self.root
+        }
+
+        fn files(&self) -> &StdPath {
+            &self.files
+        }
+    }
+
+    impl Drop for TestFilesDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn files_state(token: Option<&str>, allow_files: bool, files_dir: &StdPath) -> AppState {
+        AppState {
+            token: token.map(str::to_owned),
+            allow_control: false,
+            allow_clipboard: false,
+            clipboard: Arc::new(MemoryClipboard::new()),
+            allow_files,
+            files_dir: files_dir.to_path_buf(),
+            fps: 1,
+            quality: 50,
+            monitor: 0,
+        }
+    }
+
+    fn files_request(
+        method: &str,
+        uri: &str,
+        token_header: Option<&str>,
+        body: impl Into<Body>,
+    ) -> Request<Body> {
+        let mut builder = Request::builder().method(method).uri(uri);
+        if let Some(token) = token_header {
+            builder = builder.header("X-API-Token", token);
+        }
+        builder.body(body.into()).unwrap()
     }
 
     #[tokio::test]
@@ -1316,5 +1383,659 @@ mod tests {
         assert!(INDEX_HTML.contains("navigator.clipboard.writeText"));
         assert!(INDEX_HTML.contains("id=\"clipboard-text\""));
         assert!(INDEX_HTML.contains("id=\"clipboard-status\""));
+    }
+
+    #[test]
+    fn index_has_files_panel() {
+        assert!(INDEX_HTML.contains("id=\"files\""));
+        assert!(INDEX_HTML.contains("aria-label=\"Files\""));
+        assert!(INDEX_HTML.contains("id=\"file-input\""));
+        assert!(INDEX_HTML.contains("type=\"file\""));
+        assert!(INDEX_HTML.contains("id=\"file-upload\""));
+        assert!(INDEX_HTML.contains("id=\"files-refresh\""));
+        assert!(INDEX_HTML.contains("id=\"files-status\""));
+        assert!(INDEX_HTML.contains("id=\"files-list\""));
+        assert!(INDEX_HTML.contains("Upload"));
+        assert!(INDEX_HTML.contains("Delete"));
+        assert!(INDEX_HTML.contains("/api/files"));
+        assert!(INDEX_HTML.contains("overwrite"));
+        assert!(INDEX_HTML.contains("params.set('token', token)"));
+    }
+
+    #[test]
+    fn validate_upload_checks_name_and_size() {
+        assert!(validate_upload("report 2026-01.txt", 0).is_ok());
+        assert!(validate_upload("archive.tar.gz", MAX_FILE_SIZE).is_ok());
+        assert!(validate_upload(&"a".repeat(MAX_FILE_NAME_LEN), 1).is_ok());
+
+        let err = validate_upload("report.txt", MAX_FILE_SIZE + 1).unwrap_err();
+        assert_eq!(err.0, StatusCode::PAYLOAD_TOO_LARGE);
+
+        let mut invalid = vec![
+            String::new(),
+            ".".to_owned(),
+            "..".to_owned(),
+            ".hidden".to_owned(),
+            "a/b".to_owned(),
+            "a\\b".to_owned(),
+            "a..b".to_owned(),
+            " lead".to_owned(),
+            "trail ".to_owned(),
+            "bad\nname".to_owned(),
+            "bad\tname".to_owned(),
+            "bad\u{0}name".to_owned(),
+            "q?.txt".to_owned(),
+            "caf\u{e9}.txt".to_owned(),
+            "CON".to_owned(),
+            "nul.txt".to_owned(),
+            "COM1".to_owned(),
+            "lpt9.log".to_owned(),
+            "a".repeat(MAX_FILE_NAME_LEN + 1),
+        ];
+        invalid.push(format!("..{}", "a".repeat(10)));
+        for name in invalid {
+            let err = validate_upload(&name, 0).unwrap_err();
+            assert_eq!(err.0, StatusCode::BAD_REQUEST, "name: {name:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn files_endpoints_disabled_return_forbidden() {
+        let dir = TestFilesDir::new();
+        let app = router(files_state(Some("secret"), false, dir.files()));
+
+        let cases = [
+            ("GET", "/api/files?token=secret", Body::empty()),
+            (
+                "POST",
+                "/api/files?token=secret&name=test.txt",
+                Body::from("data"),
+            ),
+            ("GET", "/api/files/test.txt?token=secret", Body::empty()),
+            ("DELETE", "/api/files/test.txt?token=secret", Body::empty()),
+        ];
+        for (method, uri, body) in cases {
+            let response = app
+                .clone()
+                .oneshot(files_request(method, uri, None, body))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method} {uri}");
+            let body = json_body(response).await;
+            assert!(body["error"].as_str().unwrap().contains("disabled"));
+        }
+
+        // Authentication is still checked before the feature flag.
+        let response = app
+            .clone()
+            .oneshot(files_request("GET", "/api/files", None, Body::empty()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let response = app
+            .oneshot(files_request(
+                "POST",
+                "/api/files?name=test.txt",
+                None,
+                Body::from("data"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(std::fs::read_dir(dir.files()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn files_endpoints_require_token() {
+        let dir = TestFilesDir::new();
+        let app = router(files_state(Some("secret"), true, dir.files()));
+
+        let response = app
+            .clone()
+            .oneshot(files_request("GET", "/api/files", None, Body::empty()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(json_body(response).await["error"].is_string());
+
+        let response = app
+            .clone()
+            .oneshot(files_request(
+                "GET",
+                "/api/files?token=wrong",
+                None,
+                Body::empty(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let response = app
+            .clone()
+            .oneshot(files_request(
+                "GET",
+                "/api/files",
+                Some("wrong"),
+                Body::empty(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let response = app
+            .clone()
+            .oneshot(files_request(
+                "POST",
+                "/api/files?name=secret.txt",
+                None,
+                Body::from("intruder"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(std::fs::read_dir(dir.files()).unwrap().count(), 0);
+
+        let response = app
+            .clone()
+            .oneshot(files_request(
+                "GET",
+                "/api/files?token=secret",
+                None,
+                Body::empty(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = app
+            .clone()
+            .oneshot(files_request(
+                "GET",
+                "/api/files",
+                Some("secret"),
+                Body::empty(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = app
+            .clone()
+            .oneshot(files_request(
+                "POST",
+                "/api/files?token=secret&name=query.txt",
+                None,
+                Body::from("via query"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = app
+            .oneshot(files_request(
+                "POST",
+                "/api/files?name=header.txt",
+                Some("secret"),
+                Body::from("via header"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            std::fs::read_to_string(dir.files().join("header.txt")).unwrap(),
+            "via header"
+        );
+
+        let open = router(files_state(None, true, dir.files()));
+        let response = open
+            .oneshot(files_request("GET", "/api/files", None, Body::empty()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn files_upload_list_download_delete_roundtrip() {
+        let dir = TestFilesDir::new();
+        std::fs::write(dir.files().join(".hidden"), "top secret").unwrap();
+        std::fs::create_dir(dir.files().join("subdir")).unwrap();
+        let app = router(files_state(Some("secret"), true, dir.files()));
+
+        let response = app
+            .clone()
+            .oneshot(files_request(
+                "POST",
+                "/api/files?token=secret&name=b%20note.txt",
+                None,
+                Body::from("hello files"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            json_body(response).await,
+            json!({ "status": "ok", "name": "b note.txt", "size": 11 })
+        );
+
+        let binary = vec![0u8, 255, 1, 2, 3, 128];
+        let response = app
+            .clone()
+            .oneshot(files_request(
+                "POST",
+                "/api/files?token=secret&name=a.bin",
+                None,
+                Body::from(binary.clone()),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            json_body(response).await,
+            json!({ "status": "ok", "name": "a.bin", "size": binary.len() })
+        );
+
+        let response = app
+            .clone()
+            .oneshot(files_request(
+                "GET",
+                "/api/files?token=secret",
+                None,
+                Body::empty(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_body(response).await;
+        let files = body["files"].as_array().expect("files array");
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0]["name"], "a.bin");
+        assert_eq!(files[0]["size"], binary.len());
+        assert!(files[0]["modified"].is_u64());
+        assert_eq!(files[1]["name"], "b note.txt");
+        assert_eq!(files[1]["size"], 11);
+        assert!(files[1]["modified"].is_u64());
+        assert!(files.iter().all(|file| file["name"] != ".hidden"));
+        assert!(files.iter().all(|file| file["name"] != "subdir"));
+
+        let response = app
+            .clone()
+            .oneshot(files_request(
+                "GET",
+                "/api/files/a.bin?token=secret",
+                None,
+                Body::empty(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "application/octet-stream"
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_DISPOSITION)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "attachment; filename=\"a.bin\""
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(bytes.as_ref(), binary.as_slice());
+
+        let response = app
+            .clone()
+            .oneshot(files_request(
+                "GET",
+                "/api/files/b%20note.txt",
+                Some("secret"),
+                Body::empty(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(bytes.as_ref(), b"hello files");
+
+        let response = app
+            .clone()
+            .oneshot(files_request(
+                "GET",
+                "/api/files/missing.txt?token=secret",
+                None,
+                Body::empty(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert!(json_body(response).await["error"].is_string());
+
+        let response = app
+            .clone()
+            .oneshot(files_request(
+                "DELETE",
+                "/api/files/a.bin?token=secret",
+                None,
+                Body::empty(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(json_body(response).await, json!({ "status": "deleted" }));
+        assert!(!dir.files().join("a.bin").exists());
+
+        let response = app
+            .clone()
+            .oneshot(files_request(
+                "GET",
+                "/api/files?token=secret",
+                None,
+                Body::empty(),
+            ))
+            .await
+            .unwrap();
+        let body = json_body(response).await;
+        let files = body["files"].as_array().expect("files array");
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0]["name"], "b note.txt");
+
+        let response = app
+            .clone()
+            .oneshot(files_request(
+                "DELETE",
+                "/api/files/a.bin?token=secret",
+                None,
+                Body::empty(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+        let response = app
+            .oneshot(files_request(
+                "GET",
+                "/api/files/a.bin?token=secret",
+                None,
+                Body::empty(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn files_upload_conflict_and_overwrite() {
+        let dir = TestFilesDir::new();
+        let app = router(files_state(Some("secret"), true, dir.files()));
+
+        let response = app
+            .clone()
+            .oneshot(files_request(
+                "POST",
+                "/api/files?token=secret&name=dup.txt",
+                None,
+                Body::from("one"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = app
+            .clone()
+            .oneshot(files_request(
+                "POST",
+                "/api/files?token=secret&name=dup.txt",
+                None,
+                Body::from("two-two"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert!(json_body(response).await["error"]
+            .as_str()
+            .unwrap()
+            .contains("exists"));
+        assert_eq!(
+            std::fs::read_to_string(dir.files().join("dup.txt")).unwrap(),
+            "one"
+        );
+
+        let response = app
+            .clone()
+            .oneshot(files_request(
+                "POST",
+                "/api/files?token=secret&name=dup.txt&overwrite=true",
+                None,
+                Body::from("two-two"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            json_body(response).await,
+            json!({ "status": "ok", "name": "dup.txt", "size": 7 })
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.files().join("dup.txt")).unwrap(),
+            "two-two"
+        );
+
+        let response = app
+            .clone()
+            .oneshot(files_request(
+                "POST",
+                "/api/files?token=secret&name=new.txt&overwrite=true",
+                None,
+                Body::from("fresh"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            std::fs::read_to_string(dir.files().join("new.txt")).unwrap(),
+            "fresh"
+        );
+
+        let response = app
+            .oneshot(files_request(
+                "GET",
+                "/api/files?token=secret",
+                None,
+                Body::empty(),
+            ))
+            .await
+            .unwrap();
+        let body = json_body(response).await;
+        let files = body["files"].as_array().expect("files array");
+        assert_eq!(files.len(), 2);
+        let dup = files
+            .iter()
+            .find(|file| file["name"] == "dup.txt")
+            .expect("dup.txt in list");
+        assert_eq!(dup["size"], 7);
+    }
+
+    #[tokio::test]
+    async fn files_reject_invalid_names_and_traversal() {
+        let dir = TestFilesDir::new();
+        let outside = dir.root().join("secret.txt");
+        std::fs::write(&outside, "outside secret").unwrap();
+        let app = router(files_state(Some("secret"), true, dir.files()));
+
+        let post_names = [
+            "",
+            "..%2Fsecret.txt",
+            "..%5Csecret.txt",
+            "%2E%2E",
+            ".hidden",
+            "sub%2Ffile.txt",
+            "bad%00name.txt",
+            "bad%0Aname.txt",
+            "CON",
+            "com1.txt",
+        ];
+        for name in post_names {
+            let response = app
+                .clone()
+                .oneshot(files_request(
+                    "POST",
+                    &format!("/api/files?token=secret&name={name}"),
+                    None,
+                    Body::from("pwned"),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "name: {name}");
+            assert!(json_body(response).await["error"].is_string());
+        }
+        let long_name = "a".repeat(MAX_FILE_NAME_LEN + 1);
+        let response = app
+            .clone()
+            .oneshot(files_request(
+                "POST",
+                &format!("/api/files?token=secret&name={long_name}"),
+                None,
+                Body::from("pwned"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        let response = app
+            .clone()
+            .oneshot(files_request(
+                "POST",
+                "/api/files?token=secret",
+                None,
+                Body::from("pwned"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(json_body(response).await["error"]
+            .as_str()
+            .unwrap()
+            .contains("name"));
+
+        let traversal_paths = [
+            "/api/files/..%2Fsecret.txt?token=secret",
+            "/api/files/%2E%2E%2Fsecret.txt?token=secret",
+            "/api/files/..%5Csecret.txt?token=secret",
+        ];
+        for uri in traversal_paths {
+            let response = app
+                .clone()
+                .oneshot(files_request("GET", uri, None, Body::empty()))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "GET {uri}");
+
+            let response = app
+                .clone()
+                .oneshot(files_request("DELETE", uri, None, Body::empty()))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "DELETE {uri}");
+        }
+
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "outside secret");
+        assert_eq!(std::fs::read_dir(dir.files()).unwrap().count(), 0);
+
+        let response = app
+            .oneshot(files_request(
+                "POST",
+                "/api/files?token=secret&name=report%202026-01.txt",
+                None,
+                Body::from("valid"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            std::fs::read_to_string(dir.files().join("report 2026-01.txt")).unwrap(),
+            "valid"
+        );
+    }
+
+    #[tokio::test]
+    async fn files_upload_enforces_size_limit() {
+        let dir = TestFilesDir::new();
+        let app = router(files_state(Some("secret"), true, dir.files()));
+
+        let too_large = vec![b'a'; MAX_FILE_SIZE + 1];
+        let response = app
+            .clone()
+            .oneshot(files_request(
+                "POST",
+                "/api/files?token=secret&name=big.bin",
+                None,
+                Body::from(too_large),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(json_body(response).await["error"].is_string());
+        assert_eq!(std::fs::read_dir(dir.files()).unwrap().count(), 0);
+
+        // Authentication is still checked before the body limit rejection.
+        let too_large = vec![b'a'; MAX_FILE_SIZE + 1];
+        let response = app
+            .oneshot(files_request(
+                "POST",
+                "/api/files?name=big.bin",
+                None,
+                Body::from(too_large),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn files_upload_accepts_empty_body() {
+        let dir = TestFilesDir::new();
+        let app = router(files_state(Some("secret"), true, dir.files()));
+
+        let response = app
+            .clone()
+            .oneshot(files_request(
+                "POST",
+                "/api/files?token=secret&name=empty.txt",
+                None,
+                Body::empty(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            json_body(response).await,
+            json!({ "status": "ok", "name": "empty.txt", "size": 0 })
+        );
+
+        let response = app
+            .oneshot(files_request(
+                "GET",
+                "/api/files/empty.txt?token=secret",
+                None,
+                Body::empty(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert!(bytes.is_empty());
     }
 }
