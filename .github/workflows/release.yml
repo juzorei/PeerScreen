@@ -31,7 +31,8 @@ jobs:
             pkg-config clang libclang-dev \
             libxcb1-dev libxcb-randr0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-xinerama0-dev \
             libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
-            libpipewire-0.3-dev libspa-0.2-dev libdbus-1-dev \n            libegl1-mesa-dev libgl1-mesa-dev libgbm-dev
+            libpipewire-0.3-dev libspa-0.2-dev libdbus-1-dev \
+            libegl1-mesa-dev libgl1-mesa-dev libgbm-dev
 
       - uses: dtolnay/rust-toolchain@stable
         with:
