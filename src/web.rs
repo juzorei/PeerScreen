@@ -1,4 +1,4 @@
-use crate::capture::capture_jpeg;
+use crate::capture::{capture_jpeg, list_monitors};
 use crate::clipboard::Clipboard;
 use crate::input::{inject, InputEvent};
 use axum::body::{Body, Bytes};
@@ -47,6 +47,46 @@ struct TokenQuery {
 }
 
 #[derive(Debug, Deserialize)]
+struct WsQuery {
+    token: Option<String>,
+    monitor: Option<i64>,
+    fps: Option<i64>,
+    quality: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StreamSettings {
+    monitor: usize,
+    fps: u32,
+    quality: u8,
+}
+
+fn resolve_settings(state: &AppState, query: &WsQuery) -> Result<StreamSettings, String> {
+    let monitor = match query.monitor {
+        Some(value) if value >= 0 => {
+            usize::try_from(value).map_err(|_| "invalid monitor".to_string())?
+        }
+        Some(_) => return Err("monitor must be >= 0".to_string()),
+        None => state.monitor,
+    };
+    let fps = match query.fps {
+        Some(value) if (1..=30).contains(&value) => value as u32,
+        Some(_) => return Err("fps must be between 1 and 30".to_string()),
+        None => state.fps.clamp(1, 30),
+    };
+    let quality = match query.quality {
+        Some(value) if (1..=100).contains(&value) => value as u8,
+        Some(_) => return Err("quality must be between 1 and 100".to_string()),
+        None => state.quality.clamp(1, 100),
+    };
+    Ok(StreamSettings {
+        monitor,
+        fps,
+        quality,
+    })
+}
+
+#[derive(Debug, Deserialize)]
 struct FileUploadQuery {
     token: Option<String>,
     name: Option<String>,
@@ -68,6 +108,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(index))
         .route("/health", get(health))
+        .route("/api/monitors", get(get_monitors))
         .route("/ws", get(ws_handler))
         .route("/api/clipboard", get(get_clipboard).post(post_clipboard))
         .merge(files_routes)
@@ -78,15 +119,42 @@ async fn health() -> Json<Value> {
     Json(json!({ "status": "ok" }))
 }
 
+async fn get_monitors(State(state): State<AppState>) -> Json<Value> {
+    match list_monitors() {
+        Ok(monitors) => Json(json!({
+            "monitors": monitors,
+            "defaults": {
+                "monitor": state.monitor,
+                "fps": state.fps.clamp(1, 30),
+                "quality": state.quality.clamp(1, 100),
+            }
+        })),
+        Err(err) => Json(json!({
+            "monitors": [],
+            "defaults": {
+                "monitor": state.monitor,
+                "fps": state.fps.clamp(1, 30),
+                "quality": state.quality.clamp(1, 100),
+            },
+            "error": err.to_string(),
+        })),
+    }
+}
+
 async fn index() -> Html<&'static str> {
     Html(INDEX_HTML)
 }
 
-fn token_ok(state: &AppState, query: &TokenQuery) -> bool {
+fn token_matches(state: &AppState, token: Option<&str>) -> bool {
     match &state.token {
-        Some(expected) => query.token.as_deref() == Some(expected.as_str()),
+        Some(expected) => token == Some(expected.as_str()),
         None => true,
     }
+}
+
+#[cfg(test)]
+fn token_ok(state: &AppState, query: &TokenQuery) -> bool {
+    token_matches(state, query.token.as_deref())
 }
 
 fn header_token(headers: &HeaderMap) -> Option<&str> {
@@ -577,24 +645,28 @@ async fn delete_file(
 }
 
 async fn ws_handler(
-    Query(query): Query<TokenQuery>,
+    Query(query): Query<WsQuery>,
     State(state): State<AppState>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    if !token_ok(&state, &query) {
+    if !token_matches(&state, query.token.as_deref()) {
         return (StatusCode::UNAUTHORIZED, "invalid or missing token").into_response();
     }
-    ws.on_upgrade(move |socket| handle_socket(socket, state))
+    let settings = match resolve_settings(&state, &query) {
+        Ok(settings) => settings,
+        Err(message) => return (StatusCode::BAD_REQUEST, message).into_response(),
+    };
+    ws.on_upgrade(move |socket| handle_socket(socket, state, settings))
 }
 
-async fn handle_socket(socket: WebSocket, state: AppState) {
+async fn handle_socket(socket: WebSocket, state: AppState, settings: StreamSettings) {
     let (mut sender, mut receiver) = socket.split();
     let dims = Arc::new(Mutex::new((1u32, 1u32)));
     let dims_send = dims.clone();
     let dims_recv = dims.clone();
-    let fps = state.fps.clamp(1, 30) as u64;
-    let quality = state.quality;
-    let monitor = state.monitor;
+    let fps = settings.fps.clamp(1, 30) as u64;
+    let quality = settings.quality;
+    let monitor = settings.monitor;
     let allow_control = state.allow_control;
 
     let send_task = tokio::spawn(async move {
@@ -688,6 +760,9 @@ const INDEX_HTML: &str = r##"<!doctype html>
   #files-list li { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
   #files-list a { color: #8ab4ff; overflow-wrap: anywhere; }
   .file-meta { color: #93a4c3; font-size: 12px; }
+  .stream-controls { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .stream-controls label { color: #93a4c3; font-size: 12px; display: flex; gap: 4px; align-items: center; }
+  .stream-controls select, .stream-controls input { background: #0b1020; color: #e5edff; border: 1px solid #22304d; border-radius: 6px; padding: 4px 6px; font: inherit; width: auto; }
   main { flex: 1; display: flex; align-items: center; justify-content: center; padding: 12px; }
   img { max-width: 100%; max-height: calc(100vh - 200px); image-rendering: auto; border-radius: 8px; border: 1px solid #22304d; background: #000; outline: none; }
   #status { color: #93a4c3; font-size: 12px; }
@@ -697,6 +772,12 @@ const INDEX_HTML: &str = r##"<!doctype html>
 <body>
 <header>
   <strong>PeerScreen</strong>
+  <div id="stream-controls" class="stream-controls">
+    <label>Monitor <select id="monitor-select" aria-label="Monitor"></select></label>
+    <label>FPS <input id="fps-input" type="number" min="1" max="30" step="1" value="5" aria-label="FPS"></label>
+    <label>Quality <input id="quality-input" type="number" min="1" max="100" step="1" value="70" aria-label="JPEG quality"></label>
+    <button id="apply-stream" type="button">Apply</button>
+  </div>
   <span id="status" class="pill">connecting…</span>
 </header>
 <section id="clipboard" aria-label="Clipboard">
@@ -724,23 +805,87 @@ const params = new URLSearchParams(location.search);
 const token = params.get('token') || '';
 const img = document.getElementById('screen');
 const statusEl = document.getElementById('status');
+const monitorSelect = document.getElementById('monitor-select');
+const fpsInput = document.getElementById('fps-input');
+const qualityInput = document.getElementById('quality-input');
+const applyStream = document.getElementById('apply-stream');
 let lastUrl = null;
-let wsUrl = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws';
-if (token) wsUrl += '?token=' + encodeURIComponent(token);
-const ws = new WebSocket(wsUrl);
-ws.binaryType = 'blob';
-ws.onopen = () => { statusEl.textContent = 'connected'; };
-ws.onclose = () => { statusEl.textContent = 'disconnected'; };
-ws.onerror = () => { statusEl.textContent = 'connection error'; };
-ws.onmessage = (event) => {
-  if (typeof event.data === 'string') { statusEl.textContent = event.data; return; }
-  const url = URL.createObjectURL(event.data);
-  const old = lastUrl;
-  lastUrl = url;
-  img.src = url;
-  if (old) URL.revokeObjectURL(old);
-};
-function send(obj) { if (ws.readyState === 1) ws.send(JSON.stringify(obj)); }
+let ws = null;
+let settings = { monitor: 0, fps: 5, quality: 70 };
+if (params.has('monitor')) settings.monitor = Number(params.get('monitor')) || 0;
+if (params.has('fps')) settings.fps = Number(params.get('fps')) || 5;
+if (params.has('quality')) settings.quality = Number(params.get('quality')) || 70;
+function wsUrlFor(s) {
+  const p = new URLSearchParams();
+  if (token) p.set('token', token);
+  p.set('monitor', String(s.monitor));
+  p.set('fps', String(s.fps));
+  p.set('quality', String(s.quality));
+  return (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws?' + p.toString();
+}
+function connect() {
+  if (ws) { try { ws.onclose = null; ws.close(); } catch (_) {} }
+  if (lastUrl) { URL.revokeObjectURL(lastUrl); lastUrl = null; }
+  statusEl.textContent = 'connecting…';
+  const socket = new WebSocket(wsUrlFor(settings));
+  ws = socket;
+  socket.binaryType = 'blob';
+  socket.onopen = () => { if (ws === socket) statusEl.textContent = 'connected'; };
+  socket.onclose = () => { if (ws === socket) statusEl.textContent = 'disconnected'; };
+  socket.onerror = () => { if (ws === socket) statusEl.textContent = 'connection error'; };
+  socket.onmessage = (event) => {
+    if (ws !== socket) return;
+    if (typeof event.data === 'string') { statusEl.textContent = event.data; return; }
+    const url = URL.createObjectURL(event.data);
+    const old = lastUrl;
+    lastUrl = url;
+    img.src = url;
+    if (old) URL.revokeObjectURL(old);
+  };
+}
+function send(obj) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj)); }
+async function loadMonitors() {
+  try {
+    const response = await fetch('/api/monitors');
+    if (!response.ok) return;
+    const data = await response.json();
+    if (data.defaults) {
+      if (!params.has('monitor') && typeof data.defaults.monitor === 'number') settings.monitor = data.defaults.monitor;
+      if (!params.has('fps') && typeof data.defaults.fps === 'number') settings.fps = data.defaults.fps;
+      if (!params.has('quality') && typeof data.defaults.quality === 'number') settings.quality = data.defaults.quality;
+    }
+    monitorSelect.textContent = '';
+    const monitors = Array.isArray(data.monitors) ? data.monitors : [];
+    if (!monitors.length) {
+      const option = document.createElement('option');
+      option.value = String(settings.monitor);
+      option.textContent = 'Monitor ' + (settings.monitor + 1);
+      monitorSelect.appendChild(option);
+    } else {
+      for (const monitor of monitors) {
+        const option = document.createElement('option');
+        option.value = String(monitor.index);
+        const label = (monitor.name || ('Monitor ' + (monitor.index + 1))) + (monitor.width ? ' (' + monitor.width + '×' + monitor.height + ')' : '');
+        option.textContent = label;
+        if (monitor.index === settings.monitor) option.selected = true;
+        monitorSelect.appendChild(option);
+      }
+    }
+    fpsInput.value = String(settings.fps);
+    qualityInput.value = String(settings.quality);
+  } catch (_) {}
+}
+applyStream.addEventListener('click', () => {
+  const monitor = Number(monitorSelect.value);
+  const fps = Number(fpsInput.value);
+  const quality = Number(qualityInput.value);
+  if (!Number.isInteger(monitor) || monitor < 0) { statusEl.textContent = 'invalid monitor'; return; }
+  if (!Number.isInteger(fps) || fps < 1 || fps > 30) { statusEl.textContent = 'fps must be 1..30'; return; }
+  if (!Number.isInteger(quality) || quality < 1 || quality > 100) { statusEl.textContent = 'quality must be 1..100'; return; }
+  settings = { monitor, fps, quality };
+  connect();
+});
+loadMonitors().then(connect);
 function normalized(event) {
   const rect = img.getBoundingClientRect();
   return { x: (event.clientX - rect.left) / Math.max(rect.width, 1), y: (event.clientY - rect.top) / Math.max(rect.height, 1) };
@@ -749,7 +894,7 @@ img.addEventListener('click', (event) => { const p = normalized(event); send({ t
 img.addEventListener('contextmenu', (event) => { event.preventDefault(); const p = normalized(event); send({ type: 'click', x: p.x, y: p.y, button: 'right' }); });
 img.addEventListener('wheel', (event) => { event.preventDefault(); send({ type: 'scroll', dy: -event.deltaY / 100 }); }, { passive: false });
 window.addEventListener('keydown', (event) => {
-  if (event.target && event.target.closest && event.target.closest('#clipboard, #files')) return;
+  if (event.target && event.target.closest && event.target.closest('#clipboard, #files, #stream-controls')) return;
   if (event.key.length === 1 || event.key.length > 1) {
     const modifiers = [];
     if (event.ctrlKey) modifiers.push('ctrl');
@@ -2037,5 +2182,118 @@ mod tests {
             .await
             .unwrap();
         assert!(bytes.is_empty());
+    }
+
+    #[test]
+    fn resolves_stream_settings_and_rejects_invalid_values() {
+        let state = test_state();
+        let defaults = resolve_settings(
+            &state,
+            &WsQuery {
+                token: None,
+                monitor: None,
+                fps: None,
+                quality: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            defaults,
+            StreamSettings {
+                monitor: 0,
+                fps: 1,
+                quality: 50
+            }
+        );
+
+        let custom = resolve_settings(
+            &state,
+            &WsQuery {
+                token: None,
+                monitor: Some(2),
+                fps: Some(15),
+                quality: Some(80),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            custom,
+            StreamSettings {
+                monitor: 2,
+                fps: 15,
+                quality: 80
+            }
+        );
+
+        for query in [
+            WsQuery {
+                token: None,
+                monitor: Some(-1),
+                fps: None,
+                quality: None,
+            },
+            WsQuery {
+                token: None,
+                monitor: None,
+                fps: Some(0),
+                quality: None,
+            },
+            WsQuery {
+                token: None,
+                monitor: None,
+                fps: Some(31),
+                quality: None,
+            },
+            WsQuery {
+                token: None,
+                monitor: None,
+                fps: None,
+                quality: Some(0),
+            },
+            WsQuery {
+                token: None,
+                monitor: None,
+                fps: None,
+                quality: Some(101),
+            },
+        ] {
+            assert!(resolve_settings(&state, &query).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn monitors_endpoint_and_viewer_controls_work() {
+        let app = router(test_state());
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/monitors")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_body(response).await;
+        assert!(body["monitors"].is_array());
+        assert_eq!(body["defaults"]["fps"], 1);
+        assert_eq!(body["defaults"]["quality"], 50);
+        assert_eq!(body["defaults"]["monitor"], 0);
+
+        let response = app
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 1_000_000)
+            .await
+            .unwrap();
+        let html = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(html.contains("monitor-select"));
+        assert!(html.contains("fps-input"));
+        assert!(html.contains("quality-input"));
+        assert!(html.contains("apply-stream"));
+        assert!(html.contains("/api/monitors"));
     }
 }

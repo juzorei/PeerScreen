@@ -1,11 +1,39 @@
 use anyhow::{anyhow, Context, Result};
 use image::codecs::jpeg::JpegEncoder;
 use image::{DynamicImage, RgbaImage};
+use serde::Serialize;
 
 pub struct Frame {
     pub width: u32,
     pub height: u32,
     pub jpeg: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct MonitorInfo {
+    pub index: usize,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub primary: bool,
+}
+
+/// Enumerate available monitors. Individual property errors fall back to safe defaults.
+pub fn list_monitors() -> Result<Vec<MonitorInfo>> {
+    let monitors = xcap::Monitor::all().context("failed to enumerate monitors")?;
+    Ok(monitors
+        .iter()
+        .enumerate()
+        .map(|(index, monitor)| MonitorInfo {
+            index,
+            name: monitor
+                .name()
+                .unwrap_or_else(|_| format!("Monitor {}", index + 1)),
+            width: monitor.width().unwrap_or(0),
+            height: monitor.height().unwrap_or(0),
+            primary: monitor.is_primary().unwrap_or(false),
+        })
+        .collect())
 }
 
 /// Capture the selected monitor and encode it as JPEG.
