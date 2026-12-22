@@ -256,8 +256,14 @@ const INDEX_HTML: &str = r##"<!doctype html>
   * { box-sizing: border-box; }
   body { margin: 0; background: #0b1020; color: #e5edff; font: 14px/1.4 system-ui, sans-serif; display: flex; flex-direction: column; min-height: 100vh; }
   header { padding: 10px 16px; background: #121a2e; border-bottom: 1px solid #22304d; display: flex; justify-content: space-between; gap: 12px; align-items: center; }
+  #clipboard { padding: 10px 16px; background: #0f1629; border-bottom: 1px solid #22304d; display: flex; gap: 10px; align-items: flex-start; flex-wrap: wrap; }
+  #clipboard textarea { flex: 1 1 320px; min-height: 54px; resize: vertical; background: #0b1020; color: #e5edff; border: 1px solid #22304d; border-radius: 6px; padding: 8px; font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .clipboard-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  button { background: #1f2937; color: #e5edff; border: 1px solid #2f3d5c; border-radius: 6px; padding: 6px 10px; cursor: pointer; font: inherit; }
+  button:hover { background: #27344a; }
+  #clipboard-status { color: #93a4c3; font-size: 12px; }
   main { flex: 1; display: flex; align-items: center; justify-content: center; padding: 12px; }
-  img { max-width: 100%; max-height: calc(100vh - 90px); image-rendering: auto; border-radius: 8px; border: 1px solid #22304d; background: #000; outline: none; }
+  img { max-width: 100%; max-height: calc(100vh - 200px); image-rendering: auto; border-radius: 8px; border: 1px solid #22304d; background: #000; outline: none; }
   #status { color: #93a4c3; font-size: 12px; }
   .pill { padding: 3px 8px; border-radius: 999px; background: #1f2937; }
 </style>
@@ -267,6 +273,14 @@ const INDEX_HTML: &str = r##"<!doctype html>
   <strong>PeerScreen</strong>
   <span id="status" class="pill">connecting…</span>
 </header>
+<section id="clipboard" aria-label="Clipboard">
+  <textarea id="clipboard-text" rows="3" placeholder="Clipboard text" spellcheck="false" aria-label="Clipboard text"></textarea>
+  <div class="clipboard-actions">
+    <button id="clipboard-get" type="button">Get clipboard</button>
+    <button id="clipboard-send" type="button">Send clipboard</button>
+    <span id="clipboard-status" class="pill">clipboard idle</span>
+  </div>
+</section>
 <main>
   <img id="screen" alt="Remote screen" tabindex="0">
 </main>
@@ -300,6 +314,7 @@ img.addEventListener('click', (event) => { const p = normalized(event); send({ t
 img.addEventListener('contextmenu', (event) => { event.preventDefault(); const p = normalized(event); send({ type: 'click', x: p.x, y: p.y, button: 'right' }); });
 img.addEventListener('wheel', (event) => { event.preventDefault(); send({ type: 'scroll', dy: -event.deltaY / 100 }); }, { passive: false });
 window.addEventListener('keydown', (event) => {
+  if (event.target && event.target.closest && event.target.closest('#clipboard')) return;
   if (event.key.length === 1 || event.key.length > 1) {
     const modifiers = [];
     if (event.ctrlKey) modifiers.push('ctrl');
@@ -309,6 +324,58 @@ window.addEventListener('keydown', (event) => {
     const key = event.key === ' ' ? 'Space' : event.key;
     send({ type: 'key', key: key, modifiers: modifiers });
     if (event.key.length > 1 || event.ctrlKey || event.metaKey || event.altKey) event.preventDefault();
+  }
+});
+const clipboardText = document.getElementById('clipboard-text');
+const clipboardStatus = document.getElementById('clipboard-status');
+const clipboardGet = document.getElementById('clipboard-get');
+const clipboardSend = document.getElementById('clipboard-send');
+function setClipboardStatus(text) { clipboardStatus.textContent = text; }
+function clipboardUrl() {
+  return '/api/clipboard' + (token ? '?token=' + encodeURIComponent(token) : '');
+}
+function clipboardHeaders(extra) {
+  const headers = Object.assign({}, extra || {});
+  if (token) headers['X-API-Token'] = token;
+  return headers;
+}
+async function clipboardFailure(response) {
+  let message = 'HTTP ' + response.status;
+  try {
+    const data = await response.json();
+    if (data && typeof data.error === 'string') message = data.error;
+  } catch (_) {}
+  return message;
+}
+clipboardGet.addEventListener('click', async () => {
+  setClipboardStatus('reading host clipboard...');
+  try {
+    const response = await fetch(clipboardUrl(), { headers: clipboardHeaders() });
+    if (!response.ok) { setClipboardStatus('get failed: ' + await clipboardFailure(response)); return; }
+    const data = await response.json();
+    const text = typeof data.text === 'string' ? data.text : '';
+    clipboardText.value = text;
+    let copied = false;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      try { await navigator.clipboard.writeText(text); copied = true; } catch (_) { copied = false; }
+    }
+    setClipboardStatus(copied ? 'host clipboard loaded and copied to this browser' : 'host clipboard loaded');
+  } catch (err) {
+    setClipboardStatus('get failed: ' + err.message);
+  }
+});
+clipboardSend.addEventListener('click', async () => {
+  setClipboardStatus('sending to host clipboard...');
+  try {
+    const response = await fetch(clipboardUrl(), {
+      method: 'POST',
+      headers: clipboardHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ text: clipboardText.value }),
+    });
+    if (!response.ok) { setClipboardStatus('send failed: ' + await clipboardFailure(response)); return; }
+    setClipboardStatus('sent to host clipboard');
+  } catch (err) {
+    setClipboardStatus('send failed: ' + err.message);
   }
 });
 </script>
