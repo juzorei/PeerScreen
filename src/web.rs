@@ -193,8 +193,15 @@ img.addEventListener('click', (event) => { const p = normalized(event); send({ t
 img.addEventListener('contextmenu', (event) => { event.preventDefault(); const p = normalized(event); send({ type: 'click', x: p.x, y: p.y, button: 'right' }); });
 img.addEventListener('wheel', (event) => { event.preventDefault(); send({ type: 'scroll', dy: -event.deltaY / 100 }); }, { passive: false });
 window.addEventListener('keydown', (event) => {
-  if (event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey) {
-    send({ type: 'key', key: event.key });
+  if (event.key.length === 1 || event.key.length > 1) {
+    const modifiers = [];
+    if (event.ctrlKey) modifiers.push('ctrl');
+    if (event.shiftKey) modifiers.push('shift');
+    if (event.altKey) modifiers.push('alt');
+    if (event.metaKey) modifiers.push('meta');
+    const key = event.key === ' ' ? 'Space' : event.key;
+    send({ type: 'key', key: key, modifiers: modifiers });
+    if (event.key.length > 1 || event.ctrlKey || event.metaKey || event.altKey) event.preventDefault();
   }
 });
 </script>
