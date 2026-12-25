@@ -96,7 +96,7 @@ Every response includes `X-Content-Type-Options: nosniff`, `X-Frame-Options: DEN
 | --- | --- | --- |
 | `GET` | `/health` | Public health check: `{"status":"ok"}` |
 | `GET` | `/api/status` | Authenticated server status: `{"version":"1.0.0","uptime_seconds":N,"active_clients":N,"max_clients":N}` |
-| `GET` | `/api/monitors` | Monitor list and server defaults: `{"monitors":[{"index","name","width","height","primary"}],"defaults":{"monitor","fps","quality"}}` (token required when configured) |
+| `GET` | `/api/monitors` | Monitor list and server defaults: `{"monitors":[{"index","name","x","y","width","height","primary"}],"defaults":{"monitor","fps","quality"}}`. Desktop offsets `x` and `y` can be negative or `null` if unavailable. |
 | `GET` | `/api/clipboard` | Read the host clipboard: `{"text":"..."}` |
 | `POST` | `/api/clipboard` | Set the host clipboard from `{"text":"..."}` (max 1 MiB) |
 | `GET` | `/api/files` | List visible files sorted by name: `{"files":[{"name","size","modified"}]}`; `modified` is Unix time in seconds |
@@ -108,7 +108,7 @@ File API details:
 
 - Names are 1–128 characters and may contain only ASCII letters, digits, `.`, `_`, `-` and spaces. Leading dots, `..`, path separators, control characters and reserved Windows device names are rejected with `400`.
 - Hidden files (names starting with `.`) are omitted from `GET /api/files` and cannot be accessed through the API.
-- Uploading over an existing name returns `409` JSON unless `?overwrite=true` is passed.
+- Uploading over an existing name returns `409` JSON unless `?overwrite=true` is passed. The viewer locks the picker and Upload button during the request. Confirmation retries once with the original `File` and name, without clearing a newer selection.
 - Missing files return `404` JSON; uploads larger than 25 MiB return `413` JSON.
 
 ## How it works
@@ -116,11 +116,27 @@ File API details:
 1. The browser opens `/` and loads `/api/monitors` with the token (`X-API-Token` header and `?token=` query when present); the **Monitor / FPS / Quality** controls connect to `/ws?token=...&monitor=...&fps=...&quality=...` and reconnect on **Apply**. **Fullscreen** toggles fullscreen mode for the viewer.
 2. The server validates the token and query (monitor >= 0, fps 1–30, quality 1–100; invalid values return `400`), enforces `--max-clients` (returning `503` JSON when full), and sends binary JPEG frames from the selected monitor. Each accepted connection reserves a client slot that is released when either the send or receive task ends and the other task is aborted.
 3. The browser updates an `<img>` element using blob URLs. Native image dragging is disabled with `draggable="false"`.
-4. With control enabled, left click, double-click, drag, right-click, scroll and key events (including modifiers and special keys) are sent as JSON and injected using normalized coordinates. Single clicks are debounced briefly so double-clicks can be sent as a single `click` event with `count: 2`. Pointer drags past a 6 px threshold send a `drag` event (`x1`,`y1`,`x2`,`y2`), which is injected as a left press, move and release; the following click is suppressed. Right-click, scroll, keyboard, clipboard and file controls keep their existing behavior.
+4. With control enabled, the viewer sends JSON input events. Single clicks are debounced briefly so double-clicks can be sent as a single `click` with `count: 2`. Pointer drags past a 6 px threshold send a `drag` event (`x1`,`y1`,`x2`,`y2`), injected as a left press, move and release; the following click is suppressed.
 5. With clipboard enabled, the viewer's **Get clipboard** button calls `GET /api/clipboard`, shows the text in the viewer textarea and tries to copy it to the browser clipboard. **Send clipboard** calls `POST /api/clipboard` with `{"text": "..."}` to update the host clipboard. Both endpoints accept the shared token as `?token=...`, `X-API-Token` or `Authorization: Bearer`, return `403` when `--allow-clipboard` is off, and reject clipboard text larger than 1 MiB with `413`.
 6. With file transfer enabled, the viewer's **Files** panel loads `GET /api/files`. **Upload** sends the selected file as raw bytes to `POST /api/files?name=...` and asks for confirmation before retrying with `overwrite=true` on `409`. File names link to `GET /api/files/{name}` with the token included, and **Delete** calls `DELETE /api/files/{name}`. The list refreshes after each operation, and when the endpoints return `403` the panel shows the error message.
 
 The `/ws` query parameters are optional; omitted values fall back to the server-wide `--monitor`, `--fps` and `--quality` defaults.
+
+### Input mapping
+
+- Clicks, moves and both drag points use normalized coordinates. The server rounds each local coordinate, clamps it to `0..size-1`, then adds the monitor's signed desktop offset. On Windows it moves the pointer in physical desktop coordinates rather than scaling against the primary display.
+- On Linux/X11 the server looks up the selected output's physical rectangle in XRandR, not the rounded coordinates reported by `xcap` at high `Xft.dpi`. It requires a single X root and an unambiguous rectangle within XTest's coordinate range. Detected Wayland sessions have no position mapping.
+- The output, origin and size must be stable across capture, and the captured pixel dimensions must match. Unverified frames remain viewable but cannot drive positional input.
+- A `key` event carries one non-control Unicode character or a supported named key. `Ctrl`, `Shift`, `Alt` and `Meta` are modifiers on a shortcut, not text. Unknown multi-character names are ignored.
+- Positive `scroll` `dy` means down. The viewer converts 100 CSS pixels or one line into one step; a page uses the displayed image height (at least one step). Fractional deltas accumulate within the stream.
+
+### WebSocket position events
+
+Binary messages are still plain JPEGs. With control enabled, a text message `geometry:N` announces a positive, connection-local version before the first JPEG with that mapping. It stays valid across ordinary frames. An output, origin or size change gets a new version. `geometry:off` invalidates the mapping, including on capture failure; recovery gets a new version even when the original layout returns.
+
+Wait for a JPEG under the new version to decode before starting a gesture. Include its numeric `geometry` in every `click`, `mouse_move` and `drag`, for example `{"type":"click","x":0.5,"y":0.5,"geometry":1}`. Discard pending clicks and drags on a change, outage or reconnect. The server rejects missing or stale versions and only accepts positions once the corresponding JPEG has been sent.
+
+Older clients can keep viewing JPEGs but must update to send positions. The built-in viewer also displays older streams without enabling positions. Read-only streams, `key` and `scroll` need no protocol changes.
 
 ## Security
 
@@ -148,10 +164,13 @@ The `/ws` query parameters are optional; omitted values fall back to the server-
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy --all-targets --locked -- -D warnings
-cargo test --locked
+cargo clippy --all-targets --all-features --locked -- -D warnings
+cargo test --locked --workspace --all-features
+node --test tests/viewer.test.mjs
 cargo build --release --locked
 ```
+
+The Node.js 22+ test runs the embedded viewer script with synthetic events, controlled frame loads and timers, an in-memory WebSocket and deferred upload responses. It needs no packages, browser, network or desktop control.
 
 ## License
 

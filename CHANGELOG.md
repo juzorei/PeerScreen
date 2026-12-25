@@ -5,6 +5,17 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Map clicks, moves and both ends of drags to the selected monitor's signed desktop origin and last valid pixel. Discard positions before a frame is sent or when capture or geometry is unavailable. `/api/monitors` now includes `x` and `y`.
+- Use the physical XRandR output rectangle for X11 input at non-default DPI. Keep streaming JPEGs without positional control if the mapping is ambiguous, changes during capture or does not match the frame.
+- Cancel pending clicks and drags on mapping changes or loss. WebSocket `click`, `mouse_move` and `drag` now require the current `geometry` version. Binary JPEGs, read-only viewing, keys and scrolling remain compatible.
+- Ignore standalone modifiers and unsupported key names instead of typing their letters. Preserve shortcuts and single Unicode characters.
+- Scroll down for positive wheel deltas, convert pixel, line and page units, and carry fractional steps between events.
+- Keep the original file and name through a single confirmed `409` retry. Prevent overlapping uploads and preserve a newer selection.
+
 ## [1.0.0] - 2026-12-23
 
 ### Added
