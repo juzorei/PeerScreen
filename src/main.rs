@@ -112,6 +112,7 @@ async fn main() -> Result<()> {
                 fps: args.fps.clamp(1, 30),
                 quality: args.quality.clamp(1, 100),
                 monitor: args.monitor,
+                list_monitors: capture::list_monitors,
                 max_clients: usize::from(args.max_clients),
                 active_clients: Arc::new(AtomicUsize::new(0)),
                 started: Instant::now(),

@@ -1,4 +1,4 @@
-use crate::capture::{capture_jpeg, list_monitors};
+use crate::capture::{capture_jpeg, MonitorGeometry, MonitorInfo};
 use crate::clipboard::Clipboard;
 use crate::input::{inject, InputEvent};
 use axum::body::{Body, Bytes};
@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio::fs::OpenOptions;
 use tokio::io::AsyncWriteExt;
-use tokio::sync::Mutex;
+use tokio::sync::watch;
 
 /// Maximum clipboard text size accepted by `POST /api/clipboard`.
 const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
@@ -43,6 +43,7 @@ pub struct AppState {
     pub fps: u32,
     pub quality: u8,
     pub monitor: usize,
+    pub list_monitors: fn() -> anyhow::Result<Vec<MonitorInfo>>,
     pub max_clients: usize,
     pub active_clients: Arc<AtomicUsize>,
     pub started: Instant,
@@ -175,7 +176,7 @@ async fn get_monitors(
     if !request_authorized(&state, query.token.as_deref(), &headers) {
         return api_error(StatusCode::UNAUTHORIZED, "invalid or missing token");
     }
-    match list_monitors() {
+    match (state.list_monitors)() {
         Ok(monitors) => Json(json!({
             "monitors": monitors,
             "defaults": {
@@ -789,6 +790,40 @@ async fn ws_handler(
     ws.on_upgrade(move |socket| handle_socket(socket, state, settings, guard))
 }
 
+/// Per-connection version of the mapping, not a frame counter. A gesture can
+/// span ordinary JPEGs, but never an outage, output change or desktop move.
+#[derive(Clone, Copy, Default)]
+struct GeometryState {
+    epoch: u64,
+    geometry: Option<MonitorGeometry>,
+}
+
+impl GeometryState {
+    fn update(&mut self, next: Option<MonitorGeometry>) -> Option<String> {
+        if self.epoch != 0 && self.geometry == next {
+            return None;
+        }
+        self.epoch += 1;
+        self.geometry = next;
+        Some(if next.is_some() {
+            format!("geometry:{}", self.epoch)
+        } else {
+            "geometry:off".into()
+        })
+    }
+
+    fn accepts(&self, event: &InputEvent) -> bool {
+        match event {
+            InputEvent::Click { geometry, .. }
+            | InputEvent::Drag { geometry, .. }
+            | InputEvent::MouseMove { geometry, .. } => {
+                self.geometry.is_some() && self.epoch == *geometry
+            }
+            InputEvent::Scroll { .. } | InputEvent::Key { .. } => true,
+        }
+    }
+}
+
 async fn handle_socket(
     socket: WebSocket,
     state: AppState,
@@ -796,9 +831,8 @@ async fn handle_socket(
     _guard: ClientGuard,
 ) {
     let (mut sender, mut receiver) = socket.split();
-    let dims = Arc::new(Mutex::new((1u32, 1u32)));
-    let dims_send = dims.clone();
-    let dims_recv = dims.clone();
+    let mut mapping = GeometryState::default();
+    let (geometry_tx, geometry_rx) = watch::channel(mapping);
     let fps = settings.fps.clamp(1, 30) as u64;
     let quality = settings.quality;
     let monitor = settings.monitor;
@@ -820,29 +854,27 @@ async fn handle_socket(
         loop {
             interval.tick().await;
             let capture = tokio::task::spawn_blocking(move || capture_jpeg(monitor, quality)).await;
-            match capture {
-                Ok(Ok(frame)) => {
-                    *dims_send.lock().await = (frame.width, frame.height);
-                    if sender
-                        .send(Message::Binary(frame.jpeg.into()))
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-                Ok(Err(err)) => {
-                    let _ = sender
-                        .send(Message::Text(format!("capture error: {err}").into()))
-                        .await;
-                }
-                Err(err) => {
-                    let _ = sender
-                        .send(Message::Text(format!("capture task failed: {err}").into()))
-                        .await;
+            let task_failed = capture.is_err();
+            let (geometry, message) = match capture {
+                Ok(Ok(frame)) => (frame.geometry, Message::Binary(frame.jpeg.into())),
+                Ok(Err(err)) => (None, Message::Text(format!("capture error: {err}").into())),
+                Err(err) => (
+                    None,
+                    Message::Text(format!("capture task failed: {err}").into()),
+                ),
+            };
+            if let Some(notice) = mapping.update(geometry) {
+                // Neither version is valid while the new mapping is in flight.
+                geometry_tx.send_replace(GeometryState::default());
+                if allow_control && sender.send(Message::Text(notice.into())).await.is_err() {
                     break;
                 }
             }
+            if sender.send(message).await.is_err() || task_failed {
+                geometry_tx.send_replace(GeometryState::default());
+                break;
+            }
+            geometry_tx.send_replace(mapping);
         }
     });
 
@@ -854,8 +886,11 @@ async fn handle_socket(
                 }
                 match serde_json::from_str::<InputEvent>(&text) {
                     Ok(event) => {
-                        let (width, height) = *dims_recv.lock().await;
-                        if let Err(err) = inject(&event, width, height) {
+                        let mapping = *geometry_rx.borrow();
+                        if !mapping.accepts(&event) {
+                            continue;
+                        }
+                        if let Err(err) = inject(&event, mapping.geometry) {
                             tracing::warn!("input injection failed: {err:#}");
                         }
                     }
@@ -966,19 +1001,56 @@ function wsUrlFor(s) {
   p.set('quality', String(s.quality));
   return (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws?' + p.toString();
 }
+let announcedGeometry = null;
+let frameGeometry = null;
+let clickTimer = null;
+let firstClickGeometry = null;
+let pointerStart = null;
+let suppressClickUntilPress = false;
+let wheelPixels = 0;
+function resetFrame(geometry = null) {
+  announcedGeometry = geometry;
+  frameGeometry = null;
+  if (lastUrl) { URL.revokeObjectURL(lastUrl); lastUrl = null; }
+  if (clickTimer) { clearTimeout(clickTimer); clickTimer = null; }
+  firstClickGeometry = null;
+  // The browser can still emit a click after the cancelled pointer sequence.
+  if (pointerStart) suppressClickUntilPress = true;
+  pointerStart = null;
+  wheelPixels = 0;
+}
+img.addEventListener('load', () => {
+  if (lastUrl && img.currentSrc === lastUrl) frameGeometry = announcedGeometry;
+});
+img.addEventListener('error', () => resetFrame(announcedGeometry));
 function connect() {
   if (ws) { try { ws.onclose = null; ws.close(); } catch (_) {} }
-  if (lastUrl) { URL.revokeObjectURL(lastUrl); lastUrl = null; }
+  resetFrame();
   statusEl.textContent = 'connecting…';
   const socket = new WebSocket(wsUrlFor(settings));
   ws = socket;
   socket.binaryType = 'blob';
   socket.onopen = () => { if (ws === socket) statusEl.textContent = 'connected'; };
-  socket.onclose = () => { if (ws === socket) statusEl.textContent = 'disconnected'; };
-  socket.onerror = () => { if (ws === socket) statusEl.textContent = 'connection error'; };
+  socket.onclose = () => {
+    if (ws === socket) { resetFrame(); statusEl.textContent = 'disconnected'; }
+  };
+  socket.onerror = () => {
+    if (ws === socket) { resetFrame(); statusEl.textContent = 'connection error'; }
+  };
   socket.onmessage = (event) => {
     if (ws !== socket) return;
-    if (typeof event.data === 'string') { statusEl.textContent = event.data; return; }
+    if (typeof event.data === 'string') {
+      if (event.data.startsWith('geometry:')) {
+        const match = /^geometry:([1-9]\d*)$/.exec(event.data);
+        const version = match ? Number(match[1]) : null;
+        const next = Number.isSafeInteger(version) ? version : null;
+        if (next !== announcedGeometry) resetFrame(next);
+        return;
+      }
+      if (event.data.startsWith('capture ')) resetFrame();
+      statusEl.textContent = event.data;
+      return;
+    }
     const url = URL.createObjectURL(event.data);
     const old = lastUrl;
     lastUrl = url;
@@ -1041,57 +1113,91 @@ function normalized(event) {
   const rect = img.getBoundingClientRect();
   return { x: (event.clientX - rect.left) / Math.max(rect.width, 1), y: (event.clientY - rect.top) / Math.max(rect.height, 1) };
 }
-let clickTimer = null;
-let dragStart = null;
-let suppressClickUntil = 0;
+function validClick(event) {
+  // A browser may count a click on the old mapping as the first of a pair.
+  return frameGeometry !== null && !suppressClickUntilPress &&
+    (!(event.detail > 1) || firstClickGeometry === frameGeometry);
+}
 img.addEventListener('click', (event) => {
-  if (Date.now() < suppressClickUntil) { event.preventDefault(); return; }
+  pointerStart = null;
+  if (!validClick(event)) { event.preventDefault(); return; }
   const p = normalized(event);
+  const geometry = frameGeometry;
+  firstClickGeometry = geometry;
   if (clickTimer) clearTimeout(clickTimer);
   clickTimer = setTimeout(() => {
     clickTimer = null;
-    send({ type: 'click', x: p.x, y: p.y, button: 'left' });
+    if (geometry === frameGeometry) send({ type: 'click', x: p.x, y: p.y, button: 'left', geometry });
   }, 180);
 });
 img.addEventListener('dblclick', (event) => {
   event.preventDefault();
+  if (!validClick(event)) return;
   if (clickTimer) { clearTimeout(clickTimer); clickTimer = null; }
   const p = normalized(event);
-  send({ type: 'click', x: p.x, y: p.y, button: 'left', count: 2 });
+  send({ type: 'click', x: p.x, y: p.y, button: 'left', count: 2, geometry: frameGeometry });
 });
 img.addEventListener('pointerdown', (event) => {
-  if (event.button !== 0) return;
-  dragStart = normalized(event);
+  if (event.button !== 0 && event.button !== 2) return;
+  suppressClickUntilPress = frameGeometry === null;
+  if (suppressClickUntilPress) return;
+  pointerStart = { ...normalized(event), button: event.button, geometry: frameGeometry };
   if (img.setPointerCapture) { try { img.setPointerCapture(event.pointerId); } catch (_) {} }
 });
 img.addEventListener('pointerup', (event) => {
-  if (!dragStart || event.button !== 0) return;
-  const start = dragStart;
-  dragStart = null;
+  const start = pointerStart;
+  if (!start || start.released || start.button !== event.button) return;
+  // Keep the press bound until the browser dispatches click or contextmenu.
+  start.released = true;
+  if (event.button !== 0 || start.geometry !== frameGeometry) return;
   const end = normalized(event);
   const rect = img.getBoundingClientRect();
   const distance = Math.hypot((end.x - start.x) * rect.width, (end.y - start.y) * rect.height);
   if (distance >= 6) {
     if (clickTimer) { clearTimeout(clickTimer); clickTimer = null; }
-    suppressClickUntil = Date.now() + 300;
-    send({ type: 'drag', x1: start.x, y1: start.y, x2: end.x, y2: end.y });
+    suppressClickUntilPress = true;
+    send({ type: 'drag', x1: start.x, y1: start.y, x2: end.x, y2: end.y, geometry: start.geometry });
   }
 });
-img.addEventListener('pointercancel', () => { dragStart = null; });
-img.addEventListener('contextmenu', (event) => { event.preventDefault(); const p = normalized(event); send({ type: 'click', x: p.x, y: p.y, button: 'right' }); });
-img.addEventListener('wheel', (event) => { event.preventDefault(); send({ type: 'scroll', dy: -event.deltaY / 100 }); }, { passive: false });
+img.addEventListener('pointercancel', () => { pointerStart = null; suppressClickUntilPress = true; });
+img.addEventListener('contextmenu', (event) => {
+  event.preventDefault();
+  pointerStart = null;
+  if (frameGeometry === null || suppressClickUntilPress) return;
+  const p = normalized(event);
+  send({ type: 'click', x: p.x, y: p.y, button: 'right', geometry: frameGeometry });
+});
+const pixelsPerStep = 100;
+img.addEventListener('wheel', (event) => {
+  event.preventDefault();
+  if (!ws || ws.readyState !== 1) return;
+  // Read deltaMode first: some browsers choose deltaY units based on access order.
+  const mode = event.deltaMode;
+  const unit = mode === 0 ? 1 : mode === 1 ? pixelsPerStep :
+    mode === 2 ? Math.max(pixelsPerStep, img.getBoundingClientRect().height) : 0;
+  const pixels = event.deltaY * unit;
+  if (!Number.isFinite(pixels) || !pixels) return;
+  wheelPixels += pixels;
+  const dy = Math.trunc(wheelPixels / pixelsPerStep);
+  wheelPixels %= pixelsPerStep;
+  if (dy) send({ type: 'scroll', dy });
+}, { passive: false });
+const namedKeys = new Set([
+  'Enter', 'Return', 'Backspace', 'Tab', 'Escape', 'Esc', 'Delete', 'Del', 'Home', 'End',
+  'PageUp', 'PageDown', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Up', 'Down',
+  'Left', 'Right', 'Space', 'F1', 'F2', 'F3', 'F4', 'F5', 'F6', 'F7', 'F8', 'F9', 'F10', 'F11', 'F12',
+]);
 window.addEventListener('keydown', (event) => {
   if (event.target && event.target.closest && event.target.closest('#clipboard, #files, #stream-controls')) return;
-  if (event.key.length === 1 || event.key.length > 1) {
-    const modifiers = [];
-    if (event.ctrlKey) modifiers.push('ctrl');
-    if (event.shiftKey) modifiers.push('shift');
-    if (event.altKey) modifiers.push('alt');
-    if (event.metaKey) modifiers.push('meta');
-    const key = event.key === ' ' ? 'Space' : event.key;
-    send({ type: 'key', key: key, modifiers: modifiers });
-    if (event.key.length > 1 || event.ctrlKey || event.metaKey || event.altKey) event.preventDefault();
-  }
+  const key = event.key === ' ' ? 'Space' : event.key;
+  if (event.isComposing || (!namedKeys.has(key) && !/^[^\p{Cc}\p{Cs}]$/u.test(key))) return;
+  const modifiers = [];
+  if (event.ctrlKey) modifiers.push('ctrl');
+  if (event.shiftKey) modifiers.push('shift');
+  if (event.altKey) modifiers.push('alt');
+  if (event.metaKey) modifiers.push('meta');
+  send({ type: 'key', key, modifiers });
+  if (namedKeys.has(key) || event.ctrlKey || event.metaKey || event.altKey) event.preventDefault();
 });
 const clipboardText = document.getElementById('clipboard-text');
 const clipboardStatus = document.getElementById('clipboard-status');
@@ -1222,33 +1328,35 @@ async function refreshFiles() {
     setFilesStatus('list failed: ' + err.message);
   }
 }
-async function uploadFile(overwrite) {
+async function uploadFile() {
+  if (fileUpload.disabled) return;
   const file = fileInput.files && fileInput.files[0];
   if (!file) { setFilesStatus('choose a file first'); return; }
+  fileInput.disabled = fileUpload.disabled = true;
   setFilesStatus('uploading ' + file.name + '...');
   try {
-    const query = { name: file.name };
-    if (overwrite) query.overwrite = 'true';
-    const response = await fetch(filesUrl('', query), {
+    const post = (query) => fetch(filesUrl('', query), {
       method: 'POST',
       headers: fileHeaders({ 'Content-Type': 'application/octet-stream' }),
       body: file,
     });
-    if (response.status === 409 && !overwrite) {
-      if (window.confirm('"' + file.name + '" already exists. Overwrite it?')) {
-        await uploadFile(true);
-      } else {
+    let response = await post({ name: file.name });
+    if (response.status === 409) {
+      if (!window.confirm('"' + file.name + '" already exists. Overwrite it?')) {
         setFilesStatus('upload cancelled: file exists');
+        return;
       }
-      return;
+      response = await post({ name: file.name, overwrite: 'true' });
     }
     if (!response.ok) { setFilesStatus('upload failed: ' + await filesFailure(response)); return; }
     const data = await response.json();
     setFilesStatus('uploaded ' + (data.name || file.name));
-    fileInput.value = '';
+    if (fileInput.files[0] === file) fileInput.value = '';
     await refreshFiles();
   } catch (err) {
     setFilesStatus('upload failed: ' + err.message);
+  } finally {
+    fileInput.disabled = fileUpload.disabled = false;
   }
 }
 async function deleteFile(name) {
@@ -1265,7 +1373,7 @@ async function deleteFile(name) {
     setFilesStatus('delete failed: ' + err.message);
   }
 }
-fileUpload.addEventListener('click', () => uploadFile(false));
+fileUpload.addEventListener('click', uploadFile);
 filesRefresh.addEventListener('click', () => refreshFiles());
 refreshFiles();
 </script>
@@ -1284,6 +1392,53 @@ mod tests {
     use std::time::SystemTime;
     use tower::ServiceExt;
 
+    #[test]
+    fn stale_position_events_do_not_follow_a_new_or_recovered_mapping() {
+        use crate::capture::MonitorGeometry;
+        let mut mapping = GeometryState::default();
+        let a = MonitorGeometry::new(7, 1921, 240, 1920, 1080);
+        let b = MonitorGeometry::new(7, 1920, 240, 1920, 1080);
+        let events = [
+            r#"{"type":"click","x":0.5,"y":0.5,"geometry":1}"#,
+            r#"{"type":"mouse_move","x":0.5,"y":0.5,"geometry":1}"#,
+            r#"{"type":"drag","x1":0.1,"y1":0.2,"x2":0.8,"y2":0.9,"geometry":1}"#,
+        ]
+        .map(|raw| serde_json::from_str::<InputEvent>(raw).unwrap());
+        assert!(events.iter().all(|event| !mapping.accepts(event)));
+        assert_eq!(mapping.update(a).as_deref(), Some("geometry:1"));
+        assert_eq!(mapping.update(a), None);
+        assert!(events.iter().all(|event| mapping.accepts(event)));
+        assert_eq!(mapping.update(b).as_deref(), Some("geometry:2"));
+        assert!(events.iter().all(|event| !mapping.accepts(event)));
+        assert_eq!(mapping.update(None).as_deref(), Some("geometry:off"));
+        assert!(events.iter().all(|event| !mapping.accepts(event)));
+        assert_eq!(mapping.update(a).as_deref(), Some("geometry:4"));
+        assert!(events.iter().all(|event| !mapping.accepts(event)));
+        let fresh =
+            serde_json::from_str(r#"{"type":"click","x":0.5,"y":0.5,"geometry":4}"#).unwrap();
+        assert!(mapping.accepts(&fresh));
+        let replacement = MonitorGeometry::new(8, 1921, 240, 1920, 1080);
+        assert_eq!(mapping.update(replacement).as_deref(), Some("geometry:5"));
+        assert!(!mapping.accepts(&fresh));
+        assert_eq!(mapping.update(None).as_deref(), Some("geometry:off"));
+        assert_eq!(mapping.update(None), None);
+        for raw in [r#"{"type":"key","key":"a"}"#, r#"{"type":"scroll","dy":2}"#] {
+            assert!(mapping.accepts(&serde_json::from_str(raw).unwrap()));
+        }
+    }
+
+    fn fixture_monitors() -> anyhow::Result<Vec<MonitorInfo>> {
+        Ok(vec![MonitorInfo {
+            index: 0,
+            name: "Fixture".into(),
+            x: Some(-1920),
+            y: Some(-100),
+            width: 1920,
+            height: 1080,
+            primary: false,
+        }])
+    }
+
     fn test_state() -> AppState {
         AppState {
             token: Some("secret".into()),
@@ -1295,6 +1450,7 @@ mod tests {
             fps: 1,
             quality: 50,
             monitor: 0,
+            list_monitors: fixture_monitors,
             max_clients: 8,
             active_clients: Arc::new(AtomicUsize::new(0)),
             started: Instant::now(),
@@ -1316,6 +1472,7 @@ mod tests {
             fps: 1,
             quality: 50,
             monitor: 0,
+            list_monitors: fixture_monitors,
             max_clients: 8,
             active_clients: Arc::new(AtomicUsize::new(0)),
             started: Instant::now(),
@@ -1400,6 +1557,7 @@ mod tests {
             fps: 1,
             quality: 50,
             monitor: 0,
+            list_monitors: fixture_monitors,
             max_clients: 8,
             active_clients: Arc::new(AtomicUsize::new(0)),
             started: Instant::now(),
@@ -2896,7 +3054,8 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let body = json_body(response).await;
-        assert!(body["monitors"].is_array());
+        assert_eq!(body["monitors"][0]["x"], -1920);
+        assert_eq!(body["monitors"][0]["y"], -100);
         assert_eq!(body["defaults"]["fps"], 1);
         assert_eq!(body["defaults"]["quality"], 50);
         assert_eq!(body["defaults"]["monitor"], 0);

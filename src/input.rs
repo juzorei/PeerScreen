@@ -1,5 +1,6 @@
+use crate::capture::MonitorGeometry;
 use anyhow::{Context, Result};
-use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
+use enigo::{Axis, Button, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use serde::Deserialize;
 use std::thread;
 use std::time::Duration;
@@ -8,6 +9,7 @@ use std::time::Duration;
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum InputEvent {
     Click {
+        geometry: u64,
         x: f64,
         y: f64,
         #[serde(default)]
@@ -17,12 +19,14 @@ pub enum InputEvent {
         count: Option<u8>,
     },
     Drag {
+        geometry: u64,
         x1: f64,
         y1: f64,
         x2: f64,
         y2: f64,
     },
     MouseMove {
+        geometry: u64,
         x: f64,
         y: f64,
     },
@@ -30,28 +34,59 @@ pub enum InputEvent {
         dy: f64,
     },
     Key {
-        key: String,
+        #[serde(deserialize_with = "deserialize_key")]
+        key: Key,
         #[serde(default)]
         modifiers: Vec<String>,
     },
 }
 
-pub fn inject(event: &InputEvent, width: u32, height: u32) -> Result<()> {
-    let width = width.max(1) as f64;
-    let height = height.max(1) as f64;
-    let mut enigo =
-        Enigo::new(&Settings::default()).context("failed to initialize input backend")?;
+fn deserialize_key<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Key, D::Error> {
+    let name = String::deserialize(deserializer)?;
+    if let Some(key) = special_key(&name) {
+        return Ok(key);
+    }
+    let mut chars = name.chars();
+    match (chars.next(), chars.next()) {
+        (Some(ch), None) if !ch.is_control() => Ok(Key::Unicode(ch)),
+        _ => Err(serde::de::Error::custom("unsupported key")),
+    }
+}
+
+fn backend() -> Result<Enigo> {
+    Enigo::new(&Settings::default()).context("failed to initialize input backend")
+}
+
+// Enigo 0.6.1 normalizes absolute Windows coordinates against the primary display.
+#[cfg(windows)]
+fn move_to(_enigo: &mut Enigo, x: i32, y: i32) -> Result<()> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::SetPhysicalCursorPos;
+    // SAFETY: the API takes only signed physical desktop coordinates, no pointers.
+    if unsafe { SetPhysicalCursorPos(x, y) } == 0 {
+        return Err(std::io::Error::last_os_error()).context("move mouse failed");
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn move_to(enigo: &mut Enigo, x: i32, y: i32) -> Result<()> {
+    enigo
+        .move_mouse(x, y, enigo::Coordinate::Abs)
+        .context("move mouse failed")
+}
+
+pub fn inject(event: &InputEvent, geometry: Option<MonitorGeometry>) -> Result<()> {
     match event {
         InputEvent::Click {
             x,
             y,
             button,
             count,
+            ..
         } => {
-            let (px, py) = to_pixels(*x, *y, width, height);
-            enigo
-                .move_mouse(px, py, Coordinate::Abs)
-                .context("move mouse failed")?;
+            let (px, py) = to_pixels(*x, *y, geometry)?;
+            let mut enigo = backend()?;
+            move_to(&mut enigo, px, py)?;
             let button = match button.as_deref().unwrap_or("left") {
                 "right" => Button::Right,
                 "middle" => Button::Middle,
@@ -67,58 +102,43 @@ pub fn inject(event: &InputEvent, width: u32, height: u32) -> Result<()> {
                 }
             }
         }
-        InputEvent::Drag { x1, y1, x2, y2 } => {
-            let (start_x, start_y) = to_pixels(*x1, *y1, width, height);
-            let (end_x, end_y) = to_pixels(*x2, *y2, width, height);
-            enigo
-                .move_mouse(start_x, start_y, Coordinate::Abs)
-                .context("move mouse failed")?;
+        InputEvent::Drag { x1, y1, x2, y2, .. } => {
+            let (start_x, start_y) = to_pixels(*x1, *y1, geometry)?;
+            let (end_x, end_y) = to_pixels(*x2, *y2, geometry)?;
+            let mut enigo = backend()?;
+            move_to(&mut enigo, start_x, start_y)?;
             enigo
                 .button(Button::Left, Direction::Press)
                 .context("mouse press failed")?;
-            let moved = enigo.move_mouse(end_x, end_y, Coordinate::Abs);
+            let moved = move_to(&mut enigo, end_x, end_y);
             let released = enigo.button(Button::Left, Direction::Release);
             moved.context("drag move failed")?;
             released.context("mouse release failed")?;
         }
-        InputEvent::MouseMove { x, y } => {
-            let (px, py) = to_pixels(*x, *y, width, height);
-            enigo
-                .move_mouse(px, py, Coordinate::Abs)
-                .context("move mouse failed")?;
+        InputEvent::MouseMove { x, y, .. } => {
+            let (px, py) = to_pixels(*x, *y, geometry)?;
+            let mut enigo = backend()?;
+            move_to(&mut enigo, px, py)?;
         }
         InputEvent::Scroll { dy } => {
             let amount = (*dy).round() as i32;
             if amount != 0 {
-                enigo
+                backend()?
                     .scroll(amount, Axis::Vertical)
                     .context("scroll failed")?;
             }
         }
         InputEvent::Key { key, modifiers } => {
             let modifiers = parse_modifiers(modifiers)?;
+            let mut enigo = backend()?;
             for modifier in &modifiers {
                 enigo
                     .key(*modifier, Direction::Press)
                     .context("modifier press failed")?;
             }
-            let result = if let Some(special) = special_key(key) {
-                enigo
-                    .key(special, Direction::Click)
-                    .context("special key injection failed")
-            } else {
-                let mut result = Ok(());
-                for ch in key.chars() {
-                    if let Err(err) = enigo
-                        .key(Key::Unicode(ch), Direction::Click)
-                        .context("key injection failed")
-                    {
-                        result = Err(err);
-                        break;
-                    }
-                }
-                result
-            };
+            let result = enigo
+                .key(*key, Direction::Click)
+                .context("key injection failed");
             for modifier in modifiers.iter().rev() {
                 let _ = enigo.key(*modifier, Direction::Release);
             }
@@ -134,10 +154,13 @@ fn click_count(count: Option<u8>) -> u8 {
 }
 
 /// Convert normalized [0..1] coordinates to absolute screen pixels.
-pub fn to_pixels(x: f64, y: f64, width: f64, height: f64) -> (i32, i32) {
-    let x = (x.clamp(0.0, 1.0) * width).round() as i32;
-    let y = (y.clamp(0.0, 1.0) * height).round() as i32;
-    (x, y)
+fn to_pixels(x: f64, y: f64, geometry: Option<MonitorGeometry>) -> Result<(i32, i32)> {
+    let g = geometry.context("no monitor geometry for this frame")?;
+    let axis = |value: f64, origin: i32, size: u32| {
+        let local = (value.clamp(0.0, 1.0) * f64::from(size)).round() as u32;
+        origin.saturating_add_unsigned(local.min(size - 1))
+    };
+    Ok((axis(x, g.x, g.width), axis(y, g.y, g.height)))
 }
 
 fn parse_modifiers(names: &[String]) -> Result<Vec<Key>> {
@@ -192,33 +215,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn positions_without_a_frame_version_are_not_safe_to_replay() {
+        for raw in [
+            r#"{"type":"click","x":0.5,"y":0.25}"#,
+            r#"{"type":"mouse_move","x":0.5,"y":0.25}"#,
+            r#"{"type":"drag","x1":0.1,"y1":0.2,"x2":0.8,"y2":0.9}"#,
+        ] {
+            assert!(serde_json::from_str::<InputEvent>(raw).is_err(), "{raw}");
+        }
+    }
+
+    #[test]
     fn parses_events_and_coordinates() {
         let click: InputEvent =
-            serde_json::from_str(r#"{"type":"click","x":0.5,"y":0.25}"#).unwrap();
+            serde_json::from_str(r#"{"type":"click","x":0.5,"y":0.25,"geometry":1}"#).unwrap();
         match click {
             InputEvent::Click {
                 x,
                 y,
                 button,
                 count,
+                geometry,
             } => {
+                assert_eq!(geometry, 1);
                 assert_eq!(button, None);
                 assert_eq!(count, None);
-                assert_eq!(to_pixels(x, y, 1920.0, 1080.0), (960, 270));
+                assert_eq!(
+                    to_pixels(x, y, MonitorGeometry::new(7, 0, 0, 1920, 1080)).unwrap(),
+                    (960, 270)
+                );
             }
             _ => panic!("wrong variant"),
         }
-        let double: InputEvent =
-            serde_json::from_str(r#"{"type":"click","x":0.5,"y":0.5,"button":"left","count":2}"#)
-                .unwrap();
+        let double: InputEvent = serde_json::from_str(
+            r#"{"type":"click","x":0.5,"y":0.5,"button":"left","count":2,"geometry":1}"#,
+        )
+        .unwrap();
         match double {
             InputEvent::Click { count, .. } => assert_eq!(count, Some(2)),
             _ => panic!("wrong variant"),
         }
-        let drag: InputEvent =
-            serde_json::from_str(r#"{"type":"drag","x1":0.1,"y1":0.2,"x2":0.8,"y2":0.9}"#).unwrap();
+        let drag: InputEvent = serde_json::from_str(
+            r#"{"type":"drag","x1":0.1,"y1":0.2,"x2":0.8,"y2":0.9,"geometry":1}"#,
+        )
+        .unwrap();
         match drag {
-            InputEvent::Drag { x1, y1, x2, y2 } => {
+            InputEvent::Drag { x1, y1, x2, y2, .. } => {
                 assert_eq!(x1, 0.1);
                 assert_eq!(y1, 0.2);
                 assert_eq!(x2, 0.8);
@@ -239,7 +281,7 @@ mod tests {
                 .unwrap();
         match event {
             InputEvent::Key { key, modifiers } => {
-                assert_eq!(key, "c");
+                assert_eq!(key, Key::Unicode('c'));
                 assert_eq!(parse_modifiers(&modifiers).unwrap().len(), 2);
             }
             _ => panic!("wrong variant"),
@@ -253,7 +295,42 @@ mod tests {
 
     #[test]
     fn coordinates_are_clamped() {
-        assert_eq!(to_pixels(-1.0, 2.0, 100.0, 50.0), (0, 50));
+        let monitor = MonitorGeometry::new(7, 0, 0, 100, 50);
+        assert_eq!(to_pixels(-1.0, 2.0, monitor).unwrap(), (0, 49));
+        assert_eq!(to_pixels(0.9999, 1.0, monitor).unwrap(), (99, 49));
+        assert_eq!(
+            to_pixels(1.0, 1.0, MonitorGeometry::new(7, 0, 0, 1, 1)).unwrap(),
+            (0, 0)
+        );
+    }
+
+    #[test]
+    fn key_events_accept_one_character_or_a_supported_key_only() {
+        for key in [
+            "Control", "Shift", "Alt", "Meta", "AltGraph", "Dead", "F13", "Unknown", "ab", "", "\n",
+        ] {
+            let raw = serde_json::json!({"type":"key", "key":key, "modifiers":["ctrl"]});
+            assert!(
+                serde_json::from_value::<InputEvent>(raw).is_err(),
+                "{key:?}"
+            );
+        }
+        for key in ["Й", "\u{1d11e}", " ", "Space", "Enter", "ArrowRight", "F12"] {
+            let raw = serde_json::json!({"type":"key", "key":key});
+            assert!(serde_json::from_value::<InputEvent>(raw).is_ok(), "{key:?}");
+        }
+    }
+
+    #[test]
+    fn positions_require_geometry_and_include_the_signed_origin() {
+        let left = MonitorGeometry::new(7, -1920, -100, 1920, 1080);
+        assert_eq!(to_pixels(0.0, 0.0, left).unwrap(), (-1920, -100));
+        assert_eq!(to_pixels(0.5, 0.5, left).unwrap(), (-960, 440));
+        assert_eq!(to_pixels(1.0, 1.0, left).unwrap(), (-1, 979));
+        assert!(to_pixels(0.5, 0.5, None).is_err());
+        assert!(MonitorGeometry::new(7, 0, 0, 0, 10).is_none());
+        assert!(MonitorGeometry::new(7, 0, 0, 10, 0).is_none());
+        assert!(MonitorGeometry::new(7, i32::MAX, 0, 2, 1).is_none());
     }
 
     #[test]
@@ -269,9 +346,9 @@ mod tests {
     #[test]
     fn rejects_malformed_events() {
         for raw in [
-            r#"{"type":"click","x":0.5}"#,
-            r#"{"type":"click","x":0.5,"y":0.5,"count":"two"}"#,
-            r#"{"type":"drag","x1":0.1,"y1":0.2,"x2":0.8}"#,
+            r#"{"type":"click","x":0.5,"geometry":1}"#,
+            r#"{"type":"click","x":0.5,"y":0.5,"count":"two","geometry":1}"#,
+            r#"{"type":"drag","x1":0.1,"y1":0.2,"x2":0.8,"geometry":1}"#,
             r#"{"type":"unknown"}"#,
         ] {
             assert!(serde_json::from_str::<InputEvent>(raw).is_err(), "{raw}");
